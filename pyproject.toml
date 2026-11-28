@@ -49,6 +49,9 @@ dev = [
 structured-output = [
     "lm-format-enforcer>=0.10.0",
 ]
+vision = [
+    "Pillow>=9.0",
+]
 all = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
@@ -56,6 +59,7 @@ all = [
     "isort>=5.12.0",
     "flake8>=6.0.0",
     "lm-format-enforcer>=0.10.0",
+    "Pillow>=9.0",
 ]
 
 [project.scripts]

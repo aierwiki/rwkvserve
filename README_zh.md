@@ -153,6 +153,14 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+### 视觉区域
+
+注册支持区域的视觉 runner 后，`/v1/chat/completions` 的 `image_url` 可以在内联图片 `url` 旁提供 `region`。坐标依次为相对整图归一化的左、上、右、下，例如 `[0.25, 0.5, 0.5, 0.75]`。视觉塔先编码整图，再取指定区域的特征。同一个请求可对相同图片指定多个不同区域。
+
+### 视觉选项分数
+
+向 `POST /v1/vision/choice-scores` 提交 `model`、`messages` 和 `choices`，选择已注册且支持评分的视觉 runner。`messages` 沿用视觉聊天的单条用户消息和内联图片。`choices` 需要 2 到 16 个不同的单 token 续写字符串。如果答案 token 包含前导空格，请按原样提交，例如 `[" A", " B"]`。返回值按请求顺序给出下一 token 的原始 logits，并记录提示 token 数。比较图片时保持问题和候选固定。自由生成继续使用 `/v1/chat/completions`。
+
 ## CLI 参数速查
 
 ```

@@ -153,6 +153,14 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+### Visual regions
+
+A registered vision runner with region support accepts an optional `image_url.region` in `/v1/chat/completions`. Use `[left, top, right, bottom]` coordinates normalized to the full image, for example `[0.25, 0.5, 0.5, 0.75]`, alongside the inline image `url`. The runner encodes the full image and selects the visual features inside the requested region. Multiple parts can refer to the same inline image with different regions.
+
+### Visual choice scores
+
+Send `model`, `messages`, and `choices` to `POST /v1/vision/choice-scores` with a scoring-capable vision runner. Use the same single user message and inline images as visual chat. Supply two to sixteen distinct exact single-token continuations, such as `[" A", " B"]` for a runner whose answer tokens include a leading space. The endpoint returns the raw next-token logits in request order and counts only prompt tokens. Compare results from the same model and prompt. Keep the question and labels fixed when comparing images. Use `/v1/chat/completions` for generated answers.
+
 ## CLI Reference
 
 ```

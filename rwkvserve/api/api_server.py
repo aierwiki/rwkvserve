@@ -37,6 +37,8 @@ from rwkvserve.api.protocol import (
     ErrorResponse,
     ModelCard,
     ModelList,
+    VisionChoiceRequest,
+    VisionChoiceResponse,
 )
 from rwkvserve.api.model_manager import ModelManager, ModelConfig, LoadedModel
 
@@ -295,6 +297,7 @@ def create_app(
     model_name: str = "rwkv-7",
     dtype: Optional[str] = None,
     reasoning_parser=None,
+    vision_runners: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
     """
     Create the FastAPI application (supports multi-model deployment).
@@ -308,6 +311,7 @@ def create_app(
         device: Device (legacy interface).
         model_name: Model name (legacy interface).
         dtype: Data type (legacy interface).
+        vision_runners: Already loaded ordered-image runners, keyed by model name.
 
     Returns:
         FastAPI application instance.
@@ -335,7 +339,7 @@ def create_app(
             dtype=dtype,
         )]
     
-    if models is None or len(models) == 0:
+    if not models and not vision_runners:
         raise ValueError("At least one model configuration is required")
     
     app = FastAPI(
@@ -365,9 +369,11 @@ def create_app(
     print("=" * 60)
     print("Initializing RWKV models...")
     print("=" * 60)
-    print(f"Models to load: {len(models)}")
-    
-    model_manager.load_models(models)
+    print(f"Models to load: {len(models or ()) + len(vision_runners or {})}")
+
+    model_manager.load_models(models or [])
+    for name, runner in (vision_runners or {}).items():
+        model_manager.register_vision_runner(name, runner)
     
     print("=" * 60)
     print(f"All models loaded ({len(model_manager)} total)")
@@ -432,6 +438,19 @@ def create_app(
     @app.get("/v1/models")
     async def list_models():
         return model_manager.list_models()
+
+    @app.post("/v1/vision/choice-scores", response_model=VisionChoiceResponse)
+    async def score_vision_choices(request: VisionChoiceRequest):
+        service = model_manager.get_chat_service(request.model)
+        score = getattr(service, "score_choices", None)
+        if not getattr(service, "supports_images", False) or score is None:
+            error = ErrorResponse(message="Select a vision model that supports choice scoring",
+                                  type="invalid_request_error")
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=error.model_dump())
+        result = await score(request)
+        if isinstance(result, ErrorResponse):
+            return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=result.model_dump())
+        return result
     
     @app.post("/v1/chat/completions", response_model=None)
     async def create_chat_completion(
@@ -462,6 +481,12 @@ def create_app(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     content=error.model_dump(),
                 )
+
+            if (any(isinstance(message.content, list) for message in request.messages)
+                    and not getattr(chat_service, "supports_images", False)):
+                error = ErrorResponse(message="Select a vision model for image content",
+                                      type="invalid_request_error")
+                return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=error.model_dump())
             
             result = await chat_service.create_chat_completion(request)
             

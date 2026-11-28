@@ -485,7 +485,7 @@ class RWKV7Model(GenerationMixin, nn.Module):
 
         return x
 
-    def forward_with_state(self, idx, states=None):
+    def forward_with_state(self, idx, states=None, *, logits_to_keep=None):
         """
         Stateful forward pass for inference.
 
@@ -497,13 +497,16 @@ class RWKV7Model(GenerationMixin, nn.Module):
             logits: Output logits [B, T, vocab_size]
             new_states: Updated states list
         """
-        B, T = idx.size()
+        return self.forward_from_embeddings_with_state(self.emb(idx), states, logits_to_keep=logits_to_keep)
 
-        x = self.emb(idx)
+    def forward_from_embeddings_with_state(self, x, states=None, *, logits_to_keep=None):
+        """Prefill recurrent state from text and already projected image embeddings."""
+        if logits_to_keep is not None and logits_to_keep < 1:
+            raise ValueError("logits_to_keep must be positive")
         v_first = torch.empty_like(x)
 
         if states is None:
-            states = self.init_state(B)
+            states = self.init_state(x.shape[0])
 
         new_states = []
         for i, block in enumerate(self.blocks):
@@ -511,6 +514,8 @@ class RWKV7Model(GenerationMixin, nn.Module):
             x, v_first, new_layer_state = blk.forward_with_state(x, v_first, states[i])
             new_states.append(new_layer_state)
 
+        if logits_to_keep is not None:
+            x = x[:, -logits_to_keep:, :]
         x = self.ln_out(x)
         x = self.head(x)
 

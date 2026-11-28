@@ -175,6 +175,22 @@ class ModelManager:
     @property
     def default_model(self) -> Optional[str]:
         return self._default_model
+
+    def register_vision_runner(self, name: str, runner: Any) -> LoadedModel:
+        """Register an already loaded ordered-image runner."""
+        from rwkvserve.api.vision_chat import VisionChatService
+
+        if name in self._models:
+            raise ValueError(f"Model '{name}' is already loaded")
+        loaded = LoadedModel(
+            config=ModelConfig(name=name, path="", device=str(runner.device)),
+            model=runner.model, tokenizer=runner.tokenizer,
+            chat_service=VisionChatService(name, runner), completion_service=None,
+        )
+        self._models[name] = loaded
+        if self._default_model is None:
+            self._default_model = name
+        return loaded
     
     def load_model(self, config: ModelConfig) -> LoadedModel:
         """Load a single model."""

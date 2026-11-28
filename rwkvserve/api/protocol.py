@@ -7,7 +7,8 @@ Defines request and response data models compatible with the OpenAI API.
 import time
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StringConstraints
+from typing_extensions import Annotated
 
 
 # ========== Base Models ==========
@@ -73,10 +74,28 @@ class ResponseFormat(BaseModel):
 
 # ========== Chat Completion API ==========
 
+class TextPart(BaseModel):
+    type: Literal["text"]
+    text: str
+
+
+class ImageURL(BaseModel):
+    url: str
+    region: Optional[tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat]] = None
+
+
+class ImagePart(BaseModel):
+    type: Literal["image_url"]
+    image_url: ImageURL
+
+
+ChatContentPart = Annotated[Union[TextPart, ImagePart], Field(discriminator="type")]
+
+
 class ChatMessage(BaseModel):
     """Chat message."""
     role: Literal["system", "user", "assistant"] = "user"
-    content: Optional[str] = None
+    content: Optional[Union[str, List[ChatContentPart]]] = None
     reasoning_content: Optional[str] = None
     name: Optional[str] = None
 
@@ -98,6 +117,27 @@ class ChatCompletionRequest(OpenAIBaseModel):
     user: Optional[str] = None
     extra_body: Optional[Dict[str, Any]] = None
     response_format: Optional[ResponseFormat] = None
+
+
+class VisionChoiceRequest(BaseModel):
+    """Score exact single-token continuations of a visual chat prompt."""
+
+    model: str = Field(min_length=1)
+    messages: List[ChatMessage]
+    choices: List[Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128)]] = Field(
+        min_length=2, max_length=16,
+    )
+
+
+class VisionChoiceScore(BaseModel):
+    choice: str
+    logit: float = Field(allow_inf_nan=False)
+
+
+class VisionChoiceResponse(BaseModel):
+    model: str
+    scores: List[VisionChoiceScore]
+    usage: UsageInfo
 
 
 class ChatCompletionResponseChoice(BaseModel):
