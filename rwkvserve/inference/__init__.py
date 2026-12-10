@@ -4,6 +4,7 @@ Inference utilities for RWKV models
 
 from rwkvserve.inference.pipeline import InferencePipeline
 from rwkvserve.inference.generator import TextGenerator
+from rwkvserve.inference.vision import VisionRunner
 from rwkvserve.inference.batch_generator import BatchGenerator, GenerationConfig
 from rwkvserve.inference.structured_output import (
     JsonSchemaEnforcer,
@@ -29,6 +30,7 @@ from rwkvserve.inference.scheduler_core import (
 __all__ = [
     "InferencePipeline",
     "TextGenerator",
+    "VisionRunner",
     "BatchGenerator",
     "GenerationConfig",
     # Scheduler Core

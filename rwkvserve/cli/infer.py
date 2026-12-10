@@ -10,6 +10,7 @@ os.environ.setdefault("RWKV_V7_ON", "1")
 os.environ.setdefault("RWKV_JIT_ON", "1")
 
 from rwkvserve.inference import InferencePipeline, TextGenerator
+from rwkvserve.inference.vision import VisionRunner, is_vision_checkpoint
 
 
 def main():
@@ -18,6 +19,7 @@ def main():
     
     parser.add_argument("--model", type=str, required=True, help="Model export directory or checkpoint file")
     parser.add_argument("--prompt", type=str, default=None, help="Input prompt (if not provided, enter interactive mode)")
+    parser.add_argument("--image", action="append", default=[], help="Image file for a vision checkpoint (repeatable)")
     parser.add_argument("--max-tokens", type=int, default=100, help="Maximum tokens to generate")
     parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu", "npu"], help="Compute device")
     parser.add_argument("--precision", choices=["fp32", "fp16", "bf16"], help="Precision (default fp32 on Ascend, bf16 on CUDA)")
@@ -32,8 +34,6 @@ def main():
     parser.add_argument("--system-prompt", type=str, default=None, help="System prompt for chat mode")
     
     args = parser.parse_args()
-    if args.precision is None:
-        args.precision = "fp32" if args.device == "npu" else "bf16"
     
     if args.device == "cuda":
         os.environ["RWKV_CUDA_ON"] = "1"
@@ -41,6 +41,24 @@ def main():
     else:
         os.environ["RWKV_CUDA_ON"] = "0"
         os.environ["RWKV_DEVICE"] = args.device
+
+    if is_vision_checkpoint(args.model):
+        from PIL import Image
+
+        if not args.prompt or args.chat or args.stream:
+            parser.error("Vision inference requires --prompt and uses one non-streaming answer")
+        runner = VisionRunner.from_pretrained(args.model, device=args.device, dtype=args.precision)
+        images = []
+        for path in args.image:
+            with Image.open(path) as image:
+                images.append(image.convert("RGB"))
+        features = runner.encode_images(images) if images else ()
+        print(runner.generate_from_features(args.prompt, features, args.max_tokens))
+        return 0
+    if args.image:
+        parser.error("--image requires a complete vision checkpoint")
+    if args.precision is None:
+        args.precision = "fp32" if args.device == "npu" else "bf16"
     
     print("=" * 60)
     print("RWKVServe Inference")

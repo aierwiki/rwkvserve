@@ -177,14 +177,14 @@ class ModelManager:
     def default_model(self) -> Optional[str]:
         return self._default_model
 
-    def register_vision_runner(self, name: str, runner: Any) -> LoadedModel:
+    def register_vision_runner(self, name: str, runner: Any, *, config: Optional[ModelConfig] = None) -> LoadedModel:
         """Register an already loaded ordered-image runner."""
         from rwkvserve.api.vision_chat import VisionChatService
 
         if name in self._models:
             raise ValueError(f"Model '{name}' is already loaded")
         loaded = LoadedModel(
-            config=ModelConfig(name=name, path="", device=str(runner.device)),
+            config=config or ModelConfig(name=name, path="", device=str(runner.device)),
             model=runner.model, tokenizer=runner.tokenizer,
             chat_service=VisionChatService(name, runner), completion_service=None,
         )
@@ -209,6 +209,14 @@ class ModelManager:
         
         if not os.path.exists(config.path):
             raise FileNotFoundError(f"Model path does not exist: {config.path}")
+
+        from rwkvserve.inference.vision import VisionRunner, is_vision_checkpoint
+
+        if is_vision_checkpoint(config.path):
+            if config.is_data_parallel or config.lora_modules:
+                raise ValueError("Vision checkpoints use one device and their bundled LoRA weights")
+            runner = VisionRunner.from_pretrained(config.path, device=config.device, dtype=config.dtype)
+            return self.register_vision_runner(config.name, runner, config=config)
         
         if config.is_data_parallel:
             return self._load_model_data_parallel(config)

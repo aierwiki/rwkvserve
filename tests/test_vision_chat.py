@@ -1,5 +1,6 @@
 import base64
 from io import BytesIO
+import json
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -54,6 +55,22 @@ def test_ordered_images_and_plain_text():
             assert body["choices"][0]["message"]["content"] == expected
             assert body["usage"]["prompt_tokens"] == 5
         assert request(client, "hello").json()["choices"][0]["message"]["content"] == "hello"
+
+
+def test_standard_model_path_routes_a_vision_checkpoint(tmp_path, monkeypatch):
+    from rwkvserve.inference.vision import VisionRunner
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "rwkv7_vision"}))
+
+    def load(path, *, device, dtype):
+        assert path == str(tmp_path) and device == "cpu" and dtype == "fp32"
+        return FixtureRunner()
+
+    monkeypatch.setattr(VisionRunner, "from_pretrained", staticmethod(load))
+    with TestClient(create_app(model_path=str(tmp_path), model_name="visual", device="cpu", dtype="fp32")) as client:
+        response = request(client, [{"type": "text", "text": "Read the images"}, image_part(9), image_part(3)])
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "9 3"
 
 
 def test_reject_non_inline_image():

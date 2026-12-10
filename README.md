@@ -157,6 +157,17 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+### Complete vision checkpoints
+
+Install the version of `rwkvtune[vision]` that supports `rwkv7_vision` checkpoints and install `rwkvserve[vision]`. Point the standard loader at the directory containing `config.json`, the RWKV weights and tokenizer, the vision tower and processor, and the projector and LoRA weights.
+
+```bash
+rwkvserve --model-path ./vision-model --model-name rwkv-vision --device cuda
+rwkvserve-infer --model ./vision-model --device cuda --image photo.jpg --prompt 'What is visible?'
+```
+
+The API accepts ordered inline image data URLs in `/v1/chat/completions`. Vision requests use single-turn, non-streaming greedy generation. Select `--device npu` on a compatible Ascend installation.
+
 ### Visual regions
 
 A registered vision runner with region support accepts an optional `image_url.region` in `/v1/chat/completions`. Use `[left, top, right, bottom]` coordinates normalized to the full image, for example `[0.25, 0.5, 0.5, 0.75]`, alongside the inline image `url`. The runner encodes the full image and selects the visual features inside the requested region. Multiple parts can refer to the same inline image with different regions.
