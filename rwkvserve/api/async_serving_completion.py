@@ -85,7 +85,7 @@ class AsyncCompletionService(ServingEngine):
         request_id = self.generate_request_id(prefix="cmpl")
         
         sampling_params = {
-            "max_new_tokens": request.max_tokens or 16,
+            "max_tokens": request.max_tokens or 16,
             "temperature": request.temperature,
             "top_p": request.top_p,
             "top_k": request.top_k,
@@ -199,7 +199,7 @@ class AsyncCompletionService(ServingEngine):
             queues.append(queue)
             
         choices = []
-        total_prompt_tokens = 0
+        total_prompt_tokens = len(self.tokenizer.encode(prompt))
         total_completion_tokens = 0
         
         for i, queue in enumerate(queues):

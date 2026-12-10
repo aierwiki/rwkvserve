@@ -16,11 +16,11 @@ def main():
     """Entry point for rwkv-infer command"""
     parser = argparse.ArgumentParser(description="RWKV Model Inference")
     
-    parser.add_argument("--model", type=str, required=True, help="Path to model checkpoint")
+    parser.add_argument("--model", type=str, required=True, help="Model export directory or checkpoint file")
     parser.add_argument("--prompt", type=str, default=None, help="Input prompt (if not provided, enter interactive mode)")
     parser.add_argument("--max-tokens", type=int, default=100, help="Maximum tokens to generate")
-    parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"], help="Device (cuda/cpu)")
-    parser.add_argument("--precision", type=str, default="bf16", choices=["fp32", "fp16", "bf16"], help="Precision")
+    parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu", "npu"], help="Compute device")
+    parser.add_argument("--precision", choices=["fp32", "fp16", "bf16"], help="Precision (default fp32 on Ascend, bf16 on CUDA)")
     parser.add_argument("--temperature", type=float, default=0.7, help="Temperature (higher = more random)")
     parser.add_argument("--top-p", type=float, default=0.9, help="Top-p (nucleus sampling)")
     parser.add_argument("--top-k", type=int, default=0, help="Top-k sampling (0 = disabled)")
@@ -32,13 +32,15 @@ def main():
     parser.add_argument("--system-prompt", type=str, default=None, help="System prompt for chat mode")
     
     args = parser.parse_args()
+    if args.precision is None:
+        args.precision = "fp32" if args.device == "npu" else "bf16"
     
     if args.device == "cuda":
         os.environ["RWKV_CUDA_ON"] = "1"
         os.environ["RWKV_DEVICE"] = "cuda"
     else:
         os.environ["RWKV_CUDA_ON"] = "0"
-        os.environ["RWKV_DEVICE"] = "cpu"
+        os.environ["RWKV_DEVICE"] = args.device
     
     print("=" * 60)
     print("RWKVServe Inference")
@@ -55,6 +57,8 @@ def main():
             device=args.device,
             precision=args.precision,
         )
+        weight = next(pipeline.model.parameters())
+        print(f"Model device: {weight.device}, dtype: {weight.dtype}")
         generator = TextGenerator(pipeline)
     except Exception as e:
         print(f"\nError: failed to load model")

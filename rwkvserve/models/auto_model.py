@@ -90,6 +90,9 @@ class AutoModel:
         Returns:
             Model instance with loaded weights.
         """
+        from rwkvserve.utils.device import initialize_device
+
+        initialize_device(device)
         if os.path.isdir(model_path):
             config_dir = model_path
             weight_file = None

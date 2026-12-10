@@ -37,6 +37,10 @@ pip install -e ".[all]"
 
 ## Quick Start
 
+Install the [matching PyTorch, TorchNPU, and CANN releases](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md) to use Ascend. Select an NPU with `rwkvserve --model-path /path/to/model --device npu --dtype fp32` or pass `device="npu:0"` when loading a model in Python. RWKV-7 runs the PyTorch recurrence on the selected device.
+
+To generate directly from an exported model directory, run `rwkvserve-infer --model /path/to/model --device npu --prompt "Hello!"`. Standalone inference selects FP32 on Ascend by default. The directory supplies the model configuration, weights, and tokenizer exported by rwkvtune.
+
 ### 1. Start the API Server
 
 ```bash
@@ -181,7 +185,7 @@ Reasoning:
   --reasoning-parser NAME     Parser name (default: deepseek_r1)
 
 Runtime:
-  --device {auto,cuda,cpu}    Compute device (default: auto)
+  --device {auto,cuda,cpu,npu}    Compute device (default: auto)
   --dtype {fp32,fp16,bf16}    Model precision
   --max-batch-size N          Max batch size (default: 32)
   --prefill-chunk-size N      Chunked prefill block size (default: 512)

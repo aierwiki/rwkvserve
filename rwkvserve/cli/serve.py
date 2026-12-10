@@ -296,7 +296,7 @@ Features:
         "--device",
         type=str,
         default="auto",
-        choices=["auto", "cuda", "cpu"],
+        choices=["auto", "cuda", "cpu", "npu"],
         help="Default compute device (default: auto)",
     )
     runtime_group.add_argument(
@@ -438,7 +438,7 @@ Features:
                 print("Error: no model configurations found in config file")
                 return 1
 
-            model_configs = [ModelConfig.from_dict(m) for m in models_data]
+            model_configs = [ModelConfig.from_dict(m, default_device=default_device) for m in models_data]
 
         except Exception as e:
             print(f"Error: failed to parse config file: {e}")
@@ -449,9 +449,7 @@ Features:
     elif args.models:
         for model_str in args.models:
             try:
-                config = ModelConfig.from_string(model_str)
-                if config.device == "auto":
-                    config.device = default_device
+                config = ModelConfig.from_string(model_str, default_device=default_device)
                 if config.dtype is None and args.dtype:
                     config.dtype = args.dtype
                 model_configs.append(config)
@@ -502,6 +500,9 @@ Features:
         print(f"\nLoRA adapters: {len(lora_specs)}")
         for spec in lora_specs:
             print(f"  {spec.name} -> {spec.path}")
+
+    if gpu_ids and any(config.device.partition(":")[0] == "npu" for config in model_configs):
+        parser.error("--gpus selects CUDA data parallelism and cannot be used with Ascend models")
 
     for config in model_configs:
         if args.max_batch_size > 1:

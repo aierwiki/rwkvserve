@@ -15,7 +15,7 @@ except Exception:
     DEEPSPEED_AVAILABLE = False
     deepspeed = None
 
-if torch.cuda.is_available():
+if torch.cuda.is_available() and not getattr(torch.version, "hip", None):
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -233,8 +233,7 @@ class RWKV7TimeMix(nn.Module):
 
         w = -F.softplus(-(self.w0 + w_lin)) - 0.5
 
-        is_cuda = r.is_cuda
-        if is_cuda:
+        if r.device.type == "cuda":
             wkv7s_op = load_wkv7_operator(head_size=self.head_size, device='cuda', for_inference=True)
 
             dtype = r.dtype

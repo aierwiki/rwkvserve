@@ -58,7 +58,7 @@ class ModelConfig:
         return self.gpu_ids is not None and len(self.gpu_ids) > 1
     
     @classmethod
-    def from_string(cls, config_str: str) -> "ModelConfig":
+    def from_string(cls, config_str: str, default_device: str = "auto") -> "ModelConfig":
         """
         Parse model configuration from a string.
 
@@ -89,24 +89,25 @@ class ModelConfig:
             
         if remaining:
             last = remaining[-1]
-            if last in ("cpu", "cuda", "auto"):
+            if last in ("cpu", "cuda", "npu", "auto"):
                 device = remaining.pop()
-            elif last.isdigit() and len(remaining) >= 2 and remaining[-2] == "cuda":
+            elif last.isdigit() and len(remaining) >= 2 and remaining[-2] in ("cuda", "npu"):
                 device = f"{remaining[-2]}:{remaining[-1]}"
                 remaining.pop()
                 remaining.pop()
         
         path = ":".join(remaining)
         
-        return cls(name=name, path=path, device=device, dtype=dtype)
+        return cls(name=name, path=path, device=default_device if device == "auto" else device, dtype=dtype)
     
     @classmethod
-    def from_dict(cls, config_dict: Dict[str, Any]) -> "ModelConfig":
+    def from_dict(cls, config_dict: Dict[str, Any], default_device: str = "auto") -> "ModelConfig":
         """Parse model configuration from a dictionary."""
+        device = config_dict.get("device", "auto")
         return cls(
             name=config_dict["name"],
             path=config_dict["path"],
-            device=config_dict.get("device", "auto"),
+            device=default_device if device == "auto" else device,
             dtype=config_dict.get("dtype"),
             max_batch_size=config_dict.get("max_batch_size", 1),
             prefill_chunk_size=config_dict.get("prefill_chunk_size", 512),

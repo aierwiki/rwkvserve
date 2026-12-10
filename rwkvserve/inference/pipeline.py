@@ -8,7 +8,8 @@ import numpy as np
 from typing import List, Optional, Dict, Any, Union
 
 from rwkvserve.models.rwkv7 import RWKV7Model, RWKV7Config
-from rwkvserve.data.tokenizers import get_tokenizer
+from rwkvserve.data.tokenizers import AutoTokenizer, TRIE_TOKENIZER, get_tokenizer
+from rwkvserve.utils.device import initialize_device
 
 
 class InferencePipeline:
@@ -19,7 +20,7 @@ class InferencePipeline:
         model_path: Optional[str] = None,
         model_config: Optional[str] = None,
         device: str = "cuda",
-        precision: str = "bf16",
+        precision: Optional[str] = None,
         vocab_path: Optional[str] = None,
         debug_output: bool = False,
     ):
@@ -29,16 +30,38 @@ class InferencePipeline:
         Args:
             model_path: Model checkpoint path (optional if model_config is provided)
             model_config: Model config name (e.g. "0.1b", "rwkv7-1.5b" or config file path)
-            device: Device (cuda/cpu)
+            device: Compute device, for example cuda, cpu, or npu:0
             precision: Precision (fp32/fp16/bf16)
             vocab_path: Vocabulary path (optional, defaults to built-in vocab)
             debug_output: Whether to print debug info, default False
         """
+        initialize_device(device)
         self.device = torch.device(device)
-        self.precision = precision
+        self.precision = precision or ("fp32" if self.device.type == "npu" else "bf16")
         self.debug_output = debug_output
         self._first_generate = True
         
+        exported = model_path is not None and os.path.isdir(model_path) and model_config is None
+        if vocab_path is not None:
+            self.tokenizer = TRIE_TOKENIZER(vocab_path)
+        elif exported:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+        else:
+            self.tokenizer = get_tokenizer()
+
+        if exported:
+            from rwkvserve.models.auto_model import AutoModel
+
+            dtype = "fp32" if self.device.type == "cpu" else self.precision
+            self.model = AutoModel.from_pretrained(model_path, device=self.device, dtype=dtype)
+        else:
+            self.model = self._load_checkpoint(model_path, model_config)
+        self.model.eval()
+        from rwkvserve.inference.batch_generator import BatchGenerator
+
+        self.batch_generator = BatchGenerator(model=self.model, tokenizer=self.tokenizer, use_state_cache=True)
+
+    def _load_checkpoint(self, model_path, model_config):
         n_layer = None
         n_embd = None
         vocab_size = None
@@ -95,14 +118,8 @@ class InferencePipeline:
             dim_gate_lora = 0
             dim_mv_lora = 0
         
-        if vocab_path is None:
-            self.tokenizer = get_tokenizer()
-        else:
-            from rwkvserve.data.tokenizers import TRIE_TOKENIZER
-            self.tokenizer = TRIE_TOKENIZER(vocab_path)
-        
         print(f"Loading model checkpoint...")
-        checkpoint = torch.load(model_path, map_location=self.device)
+        checkpoint = torch.load(model_path, map_location="cpu" if self.device.type == "npu" else self.device)
         
         if not model_config:
             vocab_size, n_embd = checkpoint["emb.weight"].shape
@@ -140,8 +157,8 @@ class InferencePipeline:
             n_embd=n_embd,
             vocab_size=vocab_size,
             ctx_len=4096,
-            accelerator="cuda" if device == "cuda" else "cpu",
-            precision=precision,
+            accelerator=self.device.type,
+            precision=self.precision,
             head_size_a=head_size_a,
             dim_att_lora=dim_att_lora,
             dim_gate_lora=dim_gate_lora,
@@ -149,31 +166,12 @@ class InferencePipeline:
             load_model=model_path,
         )
         
-        self.model = RWKV7Model(config)
-        self.model.load_state_dict(checkpoint, strict=False)
-        self.model.to(self.device)
-        
-        if device == "cuda":
-            if precision == "fp16":
-                self.model.half()
-            elif precision == "bf16":
-                self.model.to(torch.bfloat16)
-            else:
-                self.model.float()
-        else:
-            self.model.float()
-        
-        self.model.eval()
+        model = RWKV7Model(config)
+        model.load_state_dict(checkpoint, strict=False)
+        dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(self.precision, torch.float32)
+        model.to(device=self.device, dtype=dtype if self.device.type in ("cuda", "npu") else torch.float32)
         print(f"Model loaded: {n_layer} layers, {n_embd} dims, {vocab_size} vocab size")
-        
-        from rwkvserve.inference.batch_generator import BatchGenerator
-        self.batch_generator = BatchGenerator(
-            model=self.model,
-            tokenizer=self.tokenizer,
-            config=None,
-            use_state_cache=True,
-            batch_strategy="auto"
-        )
+        return model
     
     def encode(self, text: str) -> List[int]:
         """Encode text to token IDs."""

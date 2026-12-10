@@ -146,8 +146,7 @@ def load_cpu_operator(head_size: int = 64) -> Callable:
 
     from .wkv_cpu import RUN_CPU_RWKV7
 
-    print(f"Loading RWKV7 CPU operator (head_size={head_size})")
-    print("Warning: CPU operator is 100-1000x slower than GPU")
+    print(f"Loading portable PyTorch RWKV7 recurrence (head_size={head_size})")
 
     def _cpu_operator_wrapper(r, w, k, v, a, b, state=None, return_state=False):
         output, final_state = RUN_CPU_RWKV7(r, w, k, v, a, b, head_size, state=state)
@@ -475,7 +474,16 @@ def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_si
     Returns:
         WKV operator function.
     """
-    if device == 'cpu':
+    if device == 'cuda':
+        import torch
+
+        # HIP and Hygon DTK expose devices as "cuda". The NVIDIA extensions
+        # below use NVCC flags and CUDA kernels specific to NVIDIA hardware.
+        if getattr(torch.version, "hip", None):
+            return load_cpu_operator(head_size)
+
+    if device in ('cpu', 'npu'):
+        # This PyTorch recurrence allocates its output and state on the input device.
         return load_cpu_operator(head_size)
     elif device == 'cuda':
         if for_inference:
@@ -483,7 +491,7 @@ def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_si
         else:
             return load_cuda_operator_train(head_size)
     else:
-        raise ValueError(f"Unsupported device type: {device}. Only 'cpu' and 'cuda' are supported.")
+        raise ValueError(f"Unsupported device type: {device}. Expected cpu, cuda, or npu.")
 
 
 # ============================================================================
@@ -511,6 +519,8 @@ def rwkv7_wkv(q, w, k, v, a, b, head_size=64, state=None, return_state=False):
     device_type = os.environ.get("RWKV_DEVICE", "auto")
     if device_type == "auto":
         device_type = "cuda" if q.is_cuda else "cpu"
+    if q.device.type == "npu":
+        device_type = "npu"
 
     for_inference = (state is not None) or return_state
 
@@ -518,7 +528,7 @@ def rwkv7_wkv(q, w, k, v, a, b, head_size=64, state=None, return_state=False):
 
     if for_inference and device_type == 'cuda':
         return operator(q, w, k, v, a, b, state, return_state)
-    elif for_inference and device_type == 'cpu':
+    elif for_inference and device_type in ('cpu', 'npu'):
         return operator(q, w, k, v, a, b, state=state, return_state=return_state)
     else:
         return operator(q, w, k, v, a, b)
@@ -542,6 +552,10 @@ def load_cuda_operator_infctx():
     Returns:
         CUDA infctx operator module.
     """
+    import torch
+
+    if getattr(torch.version, "hip", None):
+        return None  # The caller uses its PyTorch recurrence.
     global _cuda_operator_infctx
 
     if _cuda_operator_infctx is not None:
@@ -551,7 +565,6 @@ def load_cuda_operator_infctx():
         if _cuda_operator_infctx is not None:
             return _cuda_operator_infctx
 
-        import torch
         from torch.utils.cpp_extension import load
 
         rank = _get_rank()
