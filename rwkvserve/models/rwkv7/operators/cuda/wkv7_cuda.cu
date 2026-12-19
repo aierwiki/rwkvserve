@@ -1,13 +1,34 @@
 #include <cuda_bf16.h>
 #include <assert.h>
 
+// Built once per package and head size with -DRWKV_OP_NS=<name> (see wkv_loader.py): everything below lives in
+// that C++ namespace, so several builds can be loaded into one process without their symbols interposing.
+#ifndef RWKV_OP_NS
+#error "compile with -DRWKV_OP_NS=<namespace>"
+#endif
+
+namespace RWKV_OP_NS {
+
 using bf = __nv_bfloat16;
 __device__ inline float to_float(const bf & u) { return __bfloat162float(u); }
+#if defined(__HIP_PLATFORM_AMD__)
+// HIP's bf16 header has no __float2bfloat16_rn; __float2bfloat16 also rounds to nearest even.
+__device__ inline bf to_bf(const float & u) { return __float2bfloat16(u); }
+#else
 __device__ inline bf to_bf(const float & u) { return __float2bfloat16_rn(u); }
+#endif
 
 typedef bf * __restrict__ F_;
 
-__global__ void forward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_, F_ b_, bf* y_, float* s_, float* sa_) {
+// HIP: both kernels run with C threads per block; without a bound the compiler budgets registers for 1024-thread
+// blocks and spills. Register allocation only.
+#if defined(__HIP_PLATFORM_AMD__)
+#define WKV_BOUNDS __launch_bounds__(_C_)
+#else
+#define WKV_BOUNDS
+#endif
+
+__global__ void WKV_BOUNDS forward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_, F_ b_, bf* y_, float* s_, float* sa_) {
     constexpr int C = _C_;
     int bb = blockIdx.y, hh = blockIdx.x, i = threadIdx.x;
 
@@ -55,11 +76,22 @@ __global__ void forward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_, 
     }
 }
 
-__global__ void backward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_, F_ b_, F_ dy_, float * __restrict__ s_, float * __restrict__ sa_, bf* dw_, bf* dq_, bf* dk_, bf* dv_, bf* da_, bf* db_) {
+__global__ void WKV_BOUNDS backward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_, F_ b_, F_ dy_, float * __restrict__ s_, float * __restrict__ sa_, bf* dw_, bf* dq_, bf* dk_, bf* dv_, bf* da_, bf* db_) {
     constexpr int C = _C_;
     int bb = blockIdx.y, hh = blockIdx.x, i = threadIdx.x;
 
-    float stateT[C] = {0}, dstate[C] = {0}, dstateT[C] = {0};
+    float stateT[C] = {0}, dstateT[C] = {0};
+#if defined(__HIP_PLATFORM_AMD__)
+    // AMD RDNA3: three C-float arrays per thread spilled to scratch (548 bytes/lane); dstate lives in LDS instead (same
+    // operations in the same order). Kept identical to rwkvtune's copy of this official kernel.
+    __shared__ float dstate_s[C][C];
+#define DSTATE(j) dstate_s[j][i]
+#pragma unroll
+    for (int j = 0; j < C; j++) DSTATE(j) = 0;
+#else
+    float dstate[C] = {0};
+#define DSTATE(j) dstate[j]
+#endif
     __shared__ float w[C], q[C], k[C], v[C], a[C], b[C], dy[C], sa[C], dSb_shared[C];
     float qi, wi, ki, ai, bi, dyi;
 
@@ -96,7 +128,7 @@ __global__ void backward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_,
 #pragma unroll        
         for (int j = 0; j < C; j++) {
             stateT[j] = (stateT[j] - ki*v[j] - bi*sa[j]) * iwi;
-            dstate[j] += dyi * q[j];
+            DSTATE(j) += dyi * q[j];
             dstateT[j] += qi * dy[j];
         }
 
@@ -105,8 +137,8 @@ __global__ void backward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_,
         for (int j = 0; j < C; j++) {
             dw += dstateT[j]*stateT[j];
             dk += dstateT[j]*v[j];
-            dv += dstate[j]*k[j];
-            dSb += dstate[j]*b[j];
+            dv += DSTATE(j)*k[j];
+            dSb += DSTATE(j)*b[j];
             db += dstateT[j]*sa[j];
         }
         dw_[ind] = to_bf(dw * wi * wi_fac);
@@ -127,16 +159,19 @@ __global__ void backward_kernel(int T, int H, F_ w_, F_ q_, F_ k_, F_ v_, F_ a_,
 
 #pragma unroll        
         for (int j = 0; j < C; j++) {
-            dstate[j] = dstate[j]*w[j] + dSb * a[j];
+            DSTATE(j) = DSTATE(j)*w[j] + dSb * a[j];
             dstateT[j] = dstateT[j]*wi + ai * dSb_shared[j];
         }
     }
 }
+#undef DSTATE
 
-void cuda_forward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*z, bf*a, bf*y, float*s, float*sa) {
-    forward_kernel<<<dim3(H,B), dim3(_C_)>>>(T,H,w,q,k,v,z,a,y,s,sa);
+void cuda_forward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*z, bf*a, bf*y, float*s, float*sa, cudaStream_t stream) {
+    forward_kernel<<<dim3(H,B), dim3(_C_), 0, stream>>>(T,H,w,q,k,v,z,a,y,s,sa);
 }
-void cuda_backward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*z, bf*a, bf*dy, float*s, float*sa, bf*dw, bf*dq, bf*dk, bf*dv, bf*dz, bf*da) {
+void cuda_backward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*z, bf*a, bf*dy, float*s, float*sa, bf*dw, bf*dq, bf*dk, bf*dv, bf*dz, bf*da, cudaStream_t stream) {
     assert(T%_CHUNK_LEN_ == 0);
-    backward_kernel<<<dim3(H,B), dim3(_C_)>>>(T,H,w,q,k,v,z,a,dy,s,sa,dw,dq,dk,dv,dz,da);
+    backward_kernel<<<dim3(H,B), dim3(_C_), 0, stream>>>(T,H,w,q,k,v,z,a,dy,s,sa,dw,dq,dk,dv,dz,da);
 }
+
+}  // namespace RWKV_OP_NS

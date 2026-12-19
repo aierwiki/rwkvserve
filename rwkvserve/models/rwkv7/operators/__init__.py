@@ -15,6 +15,7 @@ from rwkvserve.models.rwkv7.operators.wkv_loader import (
     load_cuda_operator_train,
     load_cuda_operator_inference,
     load_cuda_operator_infctx,
+    resolve_wkv_operator,
 )
 
 load_wkv7_operator = load_wkv_operator
@@ -27,4 +28,5 @@ __all__ = [
     "load_cuda_operator_train",
     "load_cuda_operator_inference",
     "load_cuda_operator_infctx",
+    "resolve_wkv_operator",
 ]

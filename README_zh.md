@@ -16,7 +16,8 @@
 - **State Cache** — 基于 Trie 的前缀级状态缓存，加速重复前缀推理
 - **LoRA 热加载** — 支持加载 LoRA 适配器并在线推理（vLLM 风格的 `--enable-lora --lora-modules name=path`）
 - **Reasoning 输出** — 支持思考模式（`<think>...</think>`），分离推理过程与最终回答，兼容 `reasoning_content` 字段
-- **Data Parallel** — 多 GPU 数据并行推理，自动负载均衡
+- **Data Parallel** — 每张 GPU 一个工作进程（文本模型连同其 LoRA 适配器、视觉读图器 checkpoint 均可）；请求发给在途请求最少的进程，同一对话的下一轮留在缓存了它的那张 GPU 上（`/dp/stats`；实机检查用 `benchmarks/dp_check.py`）
+- **Pipeline Parallel** — 把一个模型的各层分到同一进程里的几张 GPU 上（`--pp N`），用于单卡放不下的模型；输出与单卡逐位相同；可与数据并行组合（`--gpus 0,1,2,3 --pp 2`），支持 State Cache、LoRA、视觉读图器和 CUDA graph（实机检查用 `benchmarks/pp_check.py`）
 - **Multi-Model** — 同时部署多个模型，按 `model` 字段自动路由
 - **Structured Output** — 通过 JSON Schema 约束生成输出格式
 - **vLLM 风格 Python API** — `LLM.generate()` 离线批量推理，支持任意数量 prompt 的连续批处理
@@ -53,7 +54,50 @@ rwkvserve \
 
 # 数据并行（多 GPU）
 rwkvserve --model model1:/path/to/model1 --gpus 0,1,2,3
+
+# 流水线并行：一个模型的各层分到两张 GPU（单卡放不下的模型）
+rwkvserve --model big:/path/to/rwkv7-13.3b.pth --gpus 0,1 --pp 2 --dtype bf16
+
+# 两者组合：两个数据并行进程，每个把模型分到两张 GPU
+rwkvserve --model big:/path/to/rwkv7-13.3b.pth --gpus 0,1,2,3 --pp 2 --dtype bf16
 ```
+
+### 多 GPU 服务
+
+**数据并行**（`--gpus 0,1,...`）：每张 GPU 一个工作进程，各自加载整个模型、有自己的引擎和 State Cache；请求发给在途最少的进程，
+同一对话的下一轮发给缓存了它的进程。每个进程默认用 `min(4, 可用核数 // 进程数)` 个 CPU 线程（PyTorch intra-op），
+`OMP_NUM_THREADS`、`RWKVSERVE_DP_WORKER_THREADS` 或 `--dp-worker-threads` 可覆盖。原因：spawn 出的进程里 PyTorch 默认每核一个线程，
+N 个进程就把 CPU 超订 N 倍，发射 kernel 的 Python 循环抢不到核、GPU 空等（2 × RTX 5090、28 核、1.5B：每进程 28 线程时只有单卡的
+0.42 倍，4 线程时 1.52 倍，输出不变）。
+
+**流水线并行**（`--pp N`）：模型各层切成 N 段连续的层，每段一张 GPU，在同一进程里（`rwkvserve/models/rwkv7/pipeline.py`）。
+- 放置：按参数字节数均衡分段（`--pp-layers 30,31` 可手动指定）；embedding 以及视觉读图器的视觉塔、读图器和前缀向量在第一张卡，
+  `ln_out` 和 head 在最后一张卡。模型先加载到 CPU 再把各部分搬到各自的卡，所以不需要单卡放得下整个模型。
+- 状态：每层的循环状态（att_x_prev、att_kv、ffn_x_prev）就在该层所在的卡上：连续批处理器每段一个状态池、槽位布局相同；
+  State Cache（存在 CPU）的条目逐层装回各自的卡。跨段只传隐状态 `x` 和 `v_first`（第 0 层的 value，后面每层都要读）：
+  每个分段点每步两次 `[batch, tokens, n_embd]` 拷贝，异步，不做主机同步。
+- 精确性：与单卡同样的 kernel、同样的数值和形状，所以在同型号 GPU 上贪心输出与单卡逐位相同（CPU 测试逐位比较；
+  `benchmarks/pp_check.py` 在 GPU 上检查）。
+- 覆盖：prefill、分块 prefill、连续批处理、decode、State Cache（跨卡保存和恢复）、LoRA 适配器（分段之后在各层所在的卡上合并）、
+  视觉读图器 checkpoint（图像上下文在每一段上镜像一份：后面各层的状态通道注入、该段各层的图像位置 LoRA；读图器读问题时每层的输出
+  拷回第一张卡；读图 prefill 线程在每张卡上有自己的 stream），以及 `--cuda-graph`：每段、每个批大小一个 graph，按段依次重放，
+  段间做边界拷贝（一个 graph 不能跨设备；结果与 eager 相同）。
+- 与 `--gpus` 一起用：编号每 N 个一组，每组一个数据并行进程；进程内这一组按顺序看作 `cuda:0..N-1`
+  （按组顺序设置 `CUDA_VISIBLE_DEVICES`，编号是本进程看到的序号）。
+- 不支持：旧的 `rwkv7_vision` checkpoint（单设备）、旧的 decode 布局（`RWKVSERVE_LEGACY_DECODE=1`）、昇腾。
+
+它带来的是容量，不是速度：各段依次执行，所以单条请求的 decode 速度约等于单卡（总工作量相同，外加边界拷贝），而每张卡只放 1/N 的权重和状态。
+长 prompt 的 prefill 自己会有一点重叠：第 k+1 块的第一段只依赖第一段在第 k 块之后的状态，主机可以在第 k 块的后面几段还在跑时就把它排进去。
+要让 decode 在多卡间重叠，需要同时有两个 decode 批在飞（vLLM 流水线并行的“虚拟引擎”做法）：批 A 在 GPU 1 上跑时批 B 在 GPU 0 上跑；
+这要求异步采样（token 通过 event 拷回，而不是每步 `.tolist()`）、紧凑槽位的移动推迟到该批这一步结束之后、CUDA graph 支持每批不同的槽位偏移、
+调度器在两个批之间交替。把一个 decode 批在一步之内拆成微批是不够的：decode 受读权重的带宽限制，每个微批都要再读一遍权重
+（13.3B 在 2 × 5090 上：估算每段每个微批约 7 ms，13.3 GB ÷ 1.8 TB/s），只有在一步已经算力受限的批大小下才划算。两者目前都还没有实现。
+
+张量并行（未实现；以后降低单条请求延迟时可以考虑）：每层的矩阵乘分到多张卡。RWKV-7 的 time mix 按 head 切：每张卡持有自己那些 head 的
+receptance/key/value 行和 LoRA 输出（w、a、v、g），只对自己的 head 跑 WKV kernel 和按 head 的 group norm（循环状态 `att_kv` 也随 head 切开，
+递推内部不需要通信），输出投影按行切（一次 all-reduce）；token shift 和 `x_prev` 需要完整的 `x`，all-reduce 之后每张卡都有。channel mix
+就是常规 MLP 的切法：`key` 按列切（4 × n_embd 个隐单元分开），relu² 本地算，`value` 按行切（一次 all-reduce）。每层每步两次 all-reduce，
+所以需要 NVLink 级别的带宽才划算；v_first 和 v 一样按 head 切。
 
 ### 2. 加载 LoRA 适配器
 
@@ -185,11 +229,17 @@ Reasoning 参数:
   --dtype {fp32,fp16,bf16}    模型精度
   --max-batch-size N          最大批大小（默认: 32）
   --prefill-chunk-size N      Chunked Prefill 块大小（默认: 512）
+  --pp N                      流水线并行：每个模型的各层分到同一进程里的 N 张 GPU（默认 1）。不带 --gpus 时
+                              从模型设备起连续 N 张；带 --gpus 时编号每 N 个一组，每组一个数据并行进程
+  --pp-layers N1,N2,...       每段的层数（默认按参数字节数均衡）
 
 服务参数:
   --host HOST                 监听地址（默认: 0.0.0.0）
   --port PORT                 监听端口（默认: 8000）
-  --gpus IDS                  数据并行 GPU 列表（如 0,1,2,3）
+  --gpus IDS                  数据并行 GPU 列表（如 0,1,2,3）：每张 GPU（每组 --pp 张 GPU）一个工作进程，
+                              按在途请求最少分配并保持对话亲和；只给一个编号（一组）则在该 GPU（这组 GPU）上进程内服务
+  --dp-worker-threads N       每个数据并行进程的 CPU 线程数（默认：设置了 OMP_NUM_THREADS 就用它，否则
+                              min(4, 核数 // 进程数)；每进程每核一个线程会超订 CPU）
   --stop                      停止运行中的服务并清理资源
   --api-key KEY               API Key 鉴权（可多次使用）
 
@@ -203,7 +253,7 @@ State Cache 参数:
 ```
 rwkvserve/
 ├── models/            # RWKV 模型实现（RWKV-7）
-│   └── rwkv7/         #   模型定义、配置、CUDA 算子
+│   └── rwkv7/         #   模型定义、配置、CUDA 算子、pipeline.py（分层）
 ├── inference/         # 推理引擎
 │   ├── scheduler_core.py    # Continuous Batching 调度器
 │   ├── state_cache.py       # Trie-based State Cache

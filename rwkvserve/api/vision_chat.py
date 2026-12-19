@@ -15,6 +15,16 @@ from rwkvserve.api.protocol import (
 
 IMAGE_TYPES = {"data:image/png;base64": "PNG", "data:image/jpeg;base64": "JPEG",
                "data:image/webp;base64": "WEBP"}
+# Limits on one inline image (request guards). In-process callers with trusted inputs (e.g. benchmark evaluation) may
+# raise them: they are read at call time.
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = 20_000_000
+
+
+def check_payload_size(data: str, payload: bytes = None) -> None:
+    """Raise ValueError when an inline image (base64 text, decoded bytes) is above MAX_IMAGE_BYTES."""
+    if len(data) > 4 * ((MAX_IMAGE_BYTES + 2) // 3) or (payload is not None and len(payload) > MAX_IMAGE_BYTES):
+        raise ValueError(f"Image payload exceeds {MAX_IMAGE_BYTES / 2 ** 20:g} MiB")
 
 
 def decode_image(url):
@@ -23,14 +33,12 @@ def decode_image(url):
     prefix, _, data = url.partition(",")
     if prefix not in IMAGE_TYPES or not data:
         raise ValueError("Use a PNG, JPEG or WebP image data URL")
-    if len(data) > 4 * ((8 * 1024 * 1024 + 2) // 3):
-        raise ValueError("Image payload exceeds 8 MiB")
+    check_payload_size(data)
     try:
         payload = base64.b64decode(data, validate=True)
-        if len(payload) > 8 * 1024 * 1024:
-            raise ValueError("Image payload exceeds 8 MiB")
+        check_payload_size(data, payload)
         with Image.open(BytesIO(payload)) as image:
-            if image.format != IMAGE_TYPES[prefix] or image.width * image.height > 20_000_000:
+            if image.format != IMAGE_TYPES[prefix] or image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ValueError("Image format or dimensions do not match the accepted limits")
             return image.convert("RGB")
     except (binascii.Error, UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:

@@ -90,6 +90,8 @@ class AutoModel:
         Returns:
             Model instance with loaded weights.
         """
+        from rwkvserve.models.rwkv7.model import enable_fast_cuda_math
+        enable_fast_cuda_math()   # serving: TF32 matmuls; no cuDNN autotuning (irreproducible convolutions: see there)
         from rwkvserve.utils.device import initialize_device
 
         initialize_device(device)
@@ -115,6 +117,12 @@ class AutoModel:
                 f"Path does not exist: {model_path}\n"
                 f"model_path should be a model directory or weight file (.pth)"
             )
+
+        if (weight_file is not None and weight_file.endswith(".pth")
+                and not os.path.isfile(os.path.join(config_dir, "config.json"))):
+            # An official RWKV-7 release (a bare .pth): read the architecture off the weights.
+            return cls._from_official_pth(weight_file, device=device, dtype=dtype,
+                                          strict=kwargs.pop("strict", True))
 
         config = RWKVConfig.from_pretrained(config_dir)
         model = cls.from_config(config)
@@ -168,6 +176,48 @@ class AutoModel:
             model = model.to(device)
 
         return model
+
+    @staticmethod
+    def config_from_state_dict(state_dict, **overrides) -> RWKVConfig:
+        """RWKVConfig of an official RWKV-7 (x070) state dict: sizes are read off the weight shapes
+        (same rule as rwkvtune's AutoModel.config_from_state_dict)."""
+        n_layer = 1 + max(int(k.split(".")[1]) for k in state_dict if k.startswith("blocks."))
+        vocab_size, n_embd = state_dict["emb.weight"].shape
+        r_k = state_dict["blocks.0.att.r_k"]
+        n_head, head_size = r_k.reshape(-1, r_k.shape[-1]).shape
+        w1, a1, g1 = (state_dict[f"blocks.0.att.{n}1"] for n in ("w", "a", "g"))
+        if a1.shape[1] != w1.shape[1]:
+            raise ValueError(f"a1 rank {a1.shape[1]} differs from w1 rank {w1.shape[1]}; RWKV7TimeMix ties them")
+        v1 = state_dict.get("blocks.1.att.v1")
+        dim_ffn = state_dict["blocks.0.ffn.key.weight"].shape[0]
+        if dim_ffn != 4 * n_embd:
+            raise ValueError(f"FFN width {dim_ffn} is not 4 x n_embd ({n_embd}); RWKV7ChannelMix assumes 4x")
+        if n_head * head_size != n_embd:
+            raise ValueError(f"r_k shape {tuple(r_k.shape)} does not match n_embd {n_embd}")
+        values = dict(n_layer=n_layer, n_embd=n_embd, vocab_size=vocab_size, head_size_a=head_size,
+                      dim_att_lora=w1.shape[1], dim_gate_lora=g1.shape[1],
+                      dim_mv_lora=v1.shape[1] if v1 is not None else 32, dim_ffn=dim_ffn)
+        values.update(overrides)
+        return RWKVConfig(**values)
+
+    @classmethod
+    def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True):
+        state_dict = torch.load(weight_file, map_location="cpu", weights_only=True)
+        config = cls.config_from_state_dict(state_dict)
+        if isinstance(dtype, str):
+            dtype = {"float32": torch.float32, "fp32": torch.float32, "float16": torch.float16,
+                     "fp16": torch.float16, "bfloat16": torch.bfloat16, "bf16": torch.bfloat16}[dtype.lower()]
+        # Build on the meta device and take the loaded tensors as parameters: no random
+        # init of a multi-billion-parameter model, no second copy in host memory.
+        with torch.device("meta"):
+            model = cls.from_config(config)
+        if dtype is not None:
+            state_dict = {k: v.to(dtype) if v.is_floating_point() else v for k, v in state_dict.items()}
+        missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
+        if missing or (strict and unexpected):
+            raise ValueError(f"Official weights do not match RWKV7Model: missing {missing[:5]}, "
+                             f"unexpected {unexpected[:5]}")
+        return model.to(device) if device is not None else model
 
     @classmethod
     def save_pretrained(

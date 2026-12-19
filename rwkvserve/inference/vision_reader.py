@@ -1,0 +1,785 @@
+"""Serving runner for question-first vision reader models (config.json ``model_type: "rwkv7_vision_reader"``).
+
+The model (``rwkvtune.vision.reader``): frozen official RWKV-7 + frozen Qwen3.5 vision tower + a trained reader that
+turns the tower features into image embeddings after reading the question through the frozen RWKV, adds
+state-channel vectors (and optionally an image-position LoRA) at image positions, and puts learned prefix vectors
+before "User:" of an image message. Everything extra acts at image positions only, so every text token, before or
+after an image, runs the original weights. Serving uses that: the runner prefills up to the end of the last image
+segment (tower, reader, one RWKV pass with the image context) and the engine continues from that state like any
+text request (rest of the prompt, decoding, later turns). The sequence format and the reader passes come from
+``VisionReaderRWKV`` itself (one implementation shared with training); this module only lays several messages,
+images and a starting state out as one input sequence.
+
+Conversation format (``render``), each piece tokenized on its own exactly as in training:
+  user, text only:            "User: {q}"
+  user, text before images:   [prefix] "User: {q}" ("\\n<image>" [K first look][K2 second look] "</image>")... "\\n{q}"
+                              (the reader sees q; the delivered "qiq" format; a recipe with question_after off
+                              ends at the last "</image>": the "plain" format)
+  user, image first:         [prefix] "User:" (image segment)... ["\\n{text}"]   (the reader does not see the text)
+  then                        "\\n\\nAssistant: <think></think" ">"   (">" is forced; generation starts after it)
+  earlier assistant replies:  "{content}\\n\\n" right after that forced ">"
+Trained: one image in the first user message, with or without text, and text-only later turns.
+NOT trained yet (served with the same rules, quality unknown): several images in one message (one segment per
+image in order, the reader per image sees the message's joined text), images in a later turn (the prefix goes
+right before that turn's "User:"), system messages ("System: {content}\\n\\n" first), and thinking mode (assistant
+marker "\\n\\nAssistant: <think" then the forced ">"; the model has not learned to close its thinking).
+Without any image the prompt is plain text and goes through the engine exactly like the base model.
+
+Serving several requests (``prefill_batch`` / ``PrefillBatcher``): the image prefills of all requests waiting at a
+moment run as one batch in a worker thread, on its own CUDA stream on GPUs, so they overlap the engine's decode steps
+(event-loop thread, default stream). In a batch: one tower call for the distinct images; the reader passes
+(``VisionReaderRWKV.read_images``: question pass, first look, second look) for the distinct (image, question) pairs in
+a few right-padded groups of similar length (padding is harmless there: only positions before it are read); and the
+final RWKV pass, which must end at each request's own last position, over common-length segments: all requests run
+together up to the shortest one's end, it leaves the batch with its state, the rest continue (exact chunked
+recurrence: no padding ever enters a state). Decoding and preprocessing of the images run before that, in the
+request's own executor thread (``load_images``). The states then cross to the engine's stream after the prefill
+stream has finished (``record_stream`` keeps the allocator from reusing them early).
+
+Pipeline parallelism (``from_pretrained(pipeline=[devices])``, rwkvserve.models.rwkv7.pipeline): the RWKV layers are
+split across the devices; the tower, the reader and the prefix vectors sit on the first one, with the embedding. The
+reader passes and the final pass run through the split model (its image contexts are mirrored on each stage's device,
+the question pass's hidden states come back to the first device); every state is per layer on its layer's device. The
+prefill batches get a side stream on every device.
+"""
+
+import asyncio
+import base64
+import binascii
+import collections
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import os
+import threading
+import time
+import warnings
+from dataclasses import dataclass, field
+from io import BytesIO
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+
+READER_MODEL_TYPE = "rwkv7_vision_reader"
+STOP = "\n\n"
+
+
+def is_reader_checkpoint(path) -> bool:
+    config = os.path.join(str(path), "config.json")
+    if not os.path.isfile(config):
+        return False
+    with open(config, encoding="utf-8") as f:
+        return json.load(f).get("model_type") == READER_MODEL_TYPE
+
+
+def official_tokenizer():
+    """The RWKV world tokenizer with "\\n\\n" as EOS (what the reader was trained with)."""
+    from rwkvserve.data.tokenizers import RWKVTokenizer
+    vocab = os.path.join(os.path.dirname(__file__), "..", "data", "tokenizers", "vocab", "rwkv_vocab_v20230424.txt")
+    return RWKVTokenizer(os.path.normpath(vocab), eos_token=STOP)
+
+
+def _image_payload(url: str) -> Tuple[bytes, str]:
+    """Bytes of an inline image data URL, with the limits of api/vision_chat.decode_image (MAX_IMAGE_BYTES)."""
+    from rwkvserve.api.vision_chat import IMAGE_TYPES, check_payload_size
+    prefix, _, data = url.partition(",")
+    if prefix not in IMAGE_TYPES or not data:
+        raise ValueError("Use a PNG, JPEG or WebP image data URL")
+    check_payload_size(data)
+    try:
+        payload = base64.b64decode(data, validate=True)
+    except binascii.Error as error:
+        raise ValueError("Invalid inline image") from error
+    check_payload_size(data, payload)
+    return payload, IMAGE_TYPES[prefix]
+
+
+@dataclass
+class ImageRef:
+    url: str
+    sha: str
+    question: str          # what the reader sees ("" when blind)
+    blind: bool
+    size: Tuple[int, int]  # (width, height) from the header
+
+
+@dataclass
+class Rendered:
+    """A conversation as one model input sequence.
+
+    keys: one entry per input unit, also the State Cache key: a token id, ("prefix", P) for the learned prefix
+    vectors, or ("image", sha256, question seen by the reader) for an image segment (first + second look:
+    ``ReaderRunner.image_positions``).
+    """
+    keys: List[Any]
+    images: List[ImageRef] = field(default_factory=list)
+    image_at: Dict[int, int] = field(default_factory=dict)  # key index -> images index
+    last_image_end: int = 0   # keys[:last_image_end] need the runner; the rest is plain text
+    positions: int = 0        # model input positions of the whole prompt (usage)
+
+
+@dataclass
+class PrefillJob:
+    """One request's image prefill: the RWKV state after ``rendered.keys[:end]`` (default: the end of the last image
+    segment; up to len(keys) to include text after it), from ``state`` (the state after keys[:start]; None = zero
+    state). pixels: {sha256: ReaderRunner.load_images output} already decoded."""
+    rendered: Rendered
+    start: int = 0
+    state: Optional[List[Dict[str, torch.Tensor]]] = None
+    pixels: Optional[Dict[str, Any]] = None
+    end: Optional[int] = None
+
+    @property
+    def stop(self) -> int:
+        end = self.rendered.last_image_end if self.end is None else self.end
+        if not self.rendered.last_image_end <= end <= len(self.rendered.keys):
+            raise ValueError(f"Prefill end {end} is not between the last image and the end of the prompt")
+        return end
+
+
+def _env_flag(name, default=True):
+    return os.environ.get(name, "1" if default else "0") not in ("0", "false", "False", "")
+
+
+class ImagePositionsWarning(RuntimeWarning):
+    """The reader returned a different number of embeddings for an image (first look, second look) than
+    ``ReaderRunner.image_positions`` predicted from its header. The prediction comes from the functions the reading
+    uses, so this is a bug; it makes usage.prompt_tokens and the batcher's position budget wrong (the prefill itself
+    uses the embeddings actually read). The tests turn it into an error."""
+
+
+class ReaderRunner:
+    """Renders chat messages in the reader's training format and prefills image segments into an RWKV state."""
+
+    max_images = 16          # per conversation
+    batch_images = 16        # images per batched prefill
+    batch_positions = 32768  # final-pass positions per batched prefill
+    pass_tokens = 16384      # rows x positions per RWKV call inside a batch (activation memory)
+    group_overhead = 2048    # reader groups: one more group costs about this many padded positions
+    tail_tokens = 512        # text after the last image the service prefills with the images (see prefill_end)
+
+    def __init__(self, vr, device=None, *, batch_prefill=None, prefill_stream=None, linger=0.0):
+        """vr: rwkvtune.vision.reader.VisionReaderRWKV built on rwkvserve's RWKV7Model.
+        batch_prefill: batch the image prefills of concurrent requests (default; RWKVSERVE_READER_BATCH=0: one at a
+            time, as before). prefill_stream: run them on their own CUDA stream (default on GPUs;
+            RWKVSERVE_READER_STREAM=0: the default stream). linger: seconds a batch waits for more requests."""
+        self.vr = vr
+        self.device = torch.device(device) if device is not None else vr.device
+        self._lock = threading.Lock()   # one multimodal prefill at a time (tower and reader memory)
+        self.batch_prefill = _env_flag("RWKVSERVE_READER_BATCH") if batch_prefill is None else bool(batch_prefill)
+        if prefill_stream is None:
+            prefill_stream = _env_flag("RWKVSERVE_READER_STREAM")
+        self.prefill_stream = bool(prefill_stream) and self.device.type == "cuda"
+        self.linger = linger
+        self._batcher = None
+
+    @classmethod
+    def from_pretrained(cls, path, *, device="cpu", dtype=None, pipeline=None, pipeline_layers=None):
+        """pipeline: devices to split the RWKV layers across (pipeline parallelism; the tower and the reader go to the
+        first one, which replaces ``device``); pipeline_layers: layers per device (default: balanced by parameter
+        bytes, the tower and reader counted with the first device)."""
+        try:
+            from rwkvtune.vision.reader.export import load_reader_parts
+            from rwkvtune.vision.reader.model import VisionReaderRWKV
+            from rwkvtune.vision.reader.tower import Tower
+        except ImportError as error:
+            raise ImportError("Vision reader checkpoints require rwkvtune with rwkvtune.vision.reader") from error
+        from rwkvserve.models import AutoModel
+        from rwkvserve.utils.device import initialize_device
+
+        if pipeline:
+            device = pipeline[0]
+        initialize_device(device)
+        device = torch.device(device)
+        if dtype is None:
+            dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        _, reader, recipe, text_model, tower_dir = load_reader_parts(path, device)
+        # pipeline: loaded on the CPU, then each part to its device (the whole model may not fit on one)
+        model = AutoModel.from_pretrained(text_model, device="cpu" if pipeline else device,
+                                          dtype=dtype).eval().requires_grad_(False)
+        tower = Tower(tower_dir, min_pixels=recipe.min_pixels, max_pixels=recipe.max_pixels).to(device)
+        if pipeline:
+            from rwkvserve.models.rwkv7.pipeline import apply_pipeline
+            extra = sum(t.numel() * t.element_size() for m in (reader, tower) if isinstance(m, torch.nn.Module)
+                        for t in m.parameters())
+            apply_pipeline(model, pipeline, pipeline_layers, first_extra_bytes=extra)
+        return cls(VisionReaderRWKV(model, tower, official_tokenizer(), reader, recipe).eval(), device)
+
+    @property
+    def model(self):
+        return self.vr.rwkv
+
+    @property
+    def devices(self) -> List[torch.device]:
+        """Every device the runner computes on (pipeline parallelism: the stage devices, the first is ``device``)."""
+        plan = getattr(self.vr.rwkv, "pipeline", None)
+        return [self.device] if plan is None else list(dict.fromkeys(plan.devices))
+
+    @property
+    def tokenizer(self):
+        return self.vr.tok
+
+    # ------------------------------------------------------------------ rendering
+    def render(self, messages, think: bool = False) -> Rendered:
+        """OpenAI chat messages -> Rendered (raises ValueError for requests the format cannot express)."""
+        from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
+
+        vr, tok = self.vr, self.vr.tok
+        P = 0 if vr.reader.prefix is None else vr.reader.prefix.shape[0]
+        forced = tok.encode(vr.recipe.answer_prefix)
+        turns = _merge(messages)
+        if not turns or turns[-1][0] != "user":
+            raise ValueError("The last message must be a user message")
+        out = Rendered(keys=[])
+        keys = out.keys
+        seen_urls: Dict[str, ImageRef] = {}
+        for i, (role, parts) in enumerate(turns):
+            texts = [t for kind, t in parts if kind == "text" and t.strip()]
+            urls = [t for kind, t in parts if kind == "image"]
+            text = clean_question("\n".join(texts))
+            if role == "system":
+                if i != 0:
+                    raise ValueError("System messages are only supported at the start of the conversation")
+                if urls:
+                    raise ValueError("Images are only supported in user messages")
+                keys += tok.encode("System: " + text + STOP)   # untrained
+            elif role == "assistant":
+                if urls:
+                    raise ValueError("Images are only supported in user messages")
+                if i == 0 or turns[i - 1][0] != "user":
+                    raise ValueError("An assistant message must follow a user message")
+                keys += tok.encode(text + STOP)
+            else:
+                if not urls:
+                    if not text:
+                        raise ValueError("A nonempty user message is required")
+                    keys += tok.encode("User: " + text)
+                else:
+                    first = next(kind for kind, t in parts if kind == "image" or t.strip())
+                    blind = first == "image"   # image first: the reader reads it without the question
+                    seen = "" if blind else text
+                    if P:
+                        keys.append(("prefix", P))
+                    keys += tok.encode("User:" if blind else "User: " + text)
+                    for url in urls:
+                        if len(out.images) == self.max_images:
+                            raise ValueError(f"Use up to {self.max_images} images per conversation")
+                        if url not in seen_urls:
+                            seen_urls[url] = self._inspect(url)
+                        ref = seen_urls[url]
+                        keys += vr.ids_open
+                        out.image_at[len(keys)] = len(out.images)
+                        out.images.append(ImageRef(url, ref.sha, seen, blind, ref.size))
+                        keys.append(("image", ref.sha, seen))
+                        out.last_image_end = len(keys)
+                        keys += vr.ids_close
+                    if text and (blind or vr.recipe.question_after):
+                        keys += tok.encode("\n" + text)   # recipe.question_after off: the "plain" format
+                last = i == len(turns) - 1
+                keys += (tok.encode(ASSISTANT_THINK) if last and think else list(vr.ids_asst)) + forced
+        out.positions = sum(1 if isinstance(k, int) else (k[1] if k[0] == "prefix" else 0) for k in keys)
+        out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
+        return out
+
+    def _inspect(self, url) -> ImageRef:
+        from PIL import Image, UnidentifiedImageError
+        from rwkvserve.api import vision_chat
+
+        payload, fmt = _image_payload(url)
+        try:
+            with Image.open(BytesIO(payload)) as image:   # header only
+                if image.format != fmt or image.width * image.height > vision_chat.MAX_IMAGE_PIXELS:
+                    raise ValueError("Image format or dimensions do not match the accepted limits")
+                size = image.size
+        except (UnidentifiedImageError, OSError) as error:
+            raise ValueError("Invalid inline image") from error
+        return ImageRef(url, hashlib.sha256(payload).hexdigest(), "", False, size)
+
+    def image_positions(self, size) -> Tuple[int, int]:
+        """(first look, second look) embeddings the reader returns for an image of this (width, height) at
+        inference: the tower grid from the header (``Tower.grid_size``: the processor's resize rule), the counts from
+        ``VisionReaderRWKV.image_tokens`` (the reader's pooling rule for the K ``prefill_batch`` asks). Not K and K2
+        themselves: the reader pools to about K cells (K2 144 of a 13 x 16 grid gives 143)."""
+        h, w = self.vr.tower.grid_size(SimpleNamespace(width=size[0], height=size[1]))
+        return self.vr.image_tokens(h, w)
+
+    # ------------------------------------------------------------------ prefill
+    @staticmethod
+    def _span_refs(rendered: Rendered, start: int) -> List[ImageRef]:
+        end = rendered.last_image_end
+        if not 0 <= start < end:
+            raise ValueError(f"Nothing to prefill in keys[{start}:{end}]")
+        return [rendered.images[rendered.image_at[i]] for i in range(start, end) if i in rendered.image_at]
+
+    def _load(self, url):
+        """Decoded image, preprocessed for the tower when it can be (CPU work)."""
+        from rwkvserve.api.vision_chat import decode_image
+        image = decode_image(url)
+        prepare = getattr(self.vr.tower, "prepare", None)
+        if prepare is None:
+            return image
+        out = prepare([image])
+        return {"pixel_values": out["pixel_values"], "image_grid_thw": out["image_grid_thw"]}
+
+    def load_images(self, rendered: Rendered, start: int = 0) -> Dict[str, Any]:
+        """Decode (and preprocess) the images a prefill from ``start`` reads, keyed by sha256 (run it in a worker
+        thread: it is CPU work that can overlap the GPU)."""
+        out = {}
+        for ref in self._span_refs(rendered, start):
+            if ref.sha not in out:
+                out[ref.sha] = self._load(ref.url)
+        return out
+
+    def prefill(self, rendered: Rendered, start: int = 0, state=None):
+        """RWKV state after keys[:last_image_end], continuing from ``state`` (the state after keys[:start];
+        None = zero state). Runs the tower and the reader for the images in keys[start:last_image_end]."""
+        return self.prefill_batch([PrefillJob(rendered, start, state)])[0]
+
+    def prefill_group(self, jobs: List[PrefillJob]) -> List[List[Dict[str, torch.Tensor]]]:
+        """``prefill_batch`` of exactly these jobs, as the batcher runs one batch (on the prefill stream on GPUs; the
+        states are ready for the engine's stream when this returns). The batcher takes whatever requests are waiting,
+        so its batches, and with them the floating-point rounding (batch shapes, row order), depend on timing; a caller
+        that forms the groups itself, the same groups in the same order every time, gets the same states every run."""
+        return self.batcher._prefill(list(jobs))
+
+    @torch.no_grad()
+    def prefill_batch(self, jobs: List[PrefillJob]) -> List[List[Dict[str, torch.Tensor]]]:
+        """``prefill`` of several requests at once (same states as one at a time, up to floating-point batch effects:
+        see the module docstring). Returns one state (per layer {name: tensor}, no batch dim) per job."""
+        vr = self.vr
+        spans = [self._span_refs(job.rendered, job.start) for job in jobs]
+        with self._lock:
+            # tower: every distinct image of the batch in one call
+            pixels = {}
+            for job, refs in zip(jobs, spans):
+                for ref in refs:
+                    if ref.sha not in pixels:
+                        given = (job.pixels or {}).get(ref.sha)
+                        pixels[ref.sha] = given if given is not None else self._load(ref.url)
+            grids = self._tower(pixels)
+            # reader: every distinct (image, question seen, blind) once
+            index = {}
+            for refs in spans:
+                for ref in refs:
+                    index.setdefault((ref.sha, ref.question, ref.blind), len(index))
+            keys = list(index)
+            Ks = [vr.inference_k(grids[sha].shape[0] * grids[sha].shape[1]) for sha, _, _ in keys]
+            reads = self._read([grids[sha] for sha, _, _ in keys], [q for _, q, _ in keys],
+                               [b for _, _, b in keys], Ks)
+            # final RWKV pass of every request, batched over common-length segments
+            items = []
+            for job, refs in zip(jobs, spans):
+                stop = job.stop
+                got = [reads[index[(ref.sha, ref.question, ref.blind)]] for ref in refs]
+                embeds = [e for e, _ in got]
+                vecs = [[v[li] for _, v in got] for li in range(len(vr.reader.state_layers))]
+                for ref, e in zip(refs, embeds):
+                    k2 = getattr(e, "k2", 0)
+                    read, predicted = (e.shape[0] - k2, k2), self.image_positions(ref.size)
+                    if read != predicted:
+                        warnings.warn(f"The reader returned {read} (first look, second look) embeddings for a "
+                                      f"{ref.size[0]}x{ref.size[1]} image, the header predicted {predicted}",
+                                      ImagePositionsWarning)
+                items.append(self._assemble_parts(job.rendered.keys[job.start:stop], embeds, vecs) + (job.state,))
+            return self._final_pass(items)
+
+    def _tower(self, pixels: Dict[str, Any]) -> Dict[str, torch.Tensor]:
+        """{sha: grid [h, w, d]} from {sha: decoded image or tower-prepared tensors} (one tower call)."""
+        shas = list(pixels)
+        values = [pixels[sha] for sha in shas]
+        if values and all(isinstance(v, dict) for v in values):
+            prepared = {"pixel_values": torch.cat([v["pixel_values"] for v in values]),
+                        "image_grid_thw": torch.cat([v["image_grid_thw"] for v in values])}
+            grids = self.vr.tower(None, prepared=prepared)
+        else:
+            grids = self.vr.tower(values)
+        return dict(zip(shas, grids))
+
+    def _groups(self, lengths: List[int]) -> List[List[int]]:
+        """Partition of the indices into groups padded to their longest member: minimises the padded positions
+        plus ``group_overhead`` per group, each group at most ``pass_tokens`` padded positions (but at least one
+        member). Groups are contiguous in length order (optimal for this cost), found by dynamic programming."""
+        order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+        n = len(order)
+        best = [0.0] + [float("inf")] * n
+        cut = [0] * (n + 1)
+        for j in range(1, n + 1):
+            longest = lengths[order[j - 1]]
+            for i in range(j - 1, -1, -1):
+                padded = (j - i) * longest
+                if i < j - 1 and padded > self.pass_tokens:
+                    break
+                cost = best[i] + padded + self.group_overhead
+                if cost < best[j]:
+                    best[j], cut[j] = cost, i
+        groups, j = [], n
+        while j > 0:
+            groups.append([order[k] for k in range(cut[j], j)])
+            j = cut[j]
+        return groups[::-1]
+
+    def _read(self, grids, questions, blinds, Ks):
+        """VisionReaderRWKV.read_images over several groups of similar length; returns per read (embeddings
+        [K (+K2), C], [state vectors [K (+K2), C] per state layer])."""
+        tok = self.vr.tok
+        lengths = [len(tok.encode("User: " + ("" if b else q))) + K for q, b, K in zip(questions, blinds, Ks)]
+        out = [None] * len(Ks)
+        for group in self._groups(lengths):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                embeds, vecs = self.vr.read_images([questions[i] for i in group], [grids[i] for i in group],
+                                                   [Ks[i] for i in group], blind=[blinds[i] for i in group])
+            for j, i in enumerate(group):
+                out[i] = (embeds[j], [layer[j] for layer in vecs])
+        return out
+
+    def _to_device(self, values, dtype=torch.long, device=None):
+        """A small host list as a device tensor without a stream sync (pinned staging on GPUs)."""
+        device = self.device if device is None else device
+        t = torch.tensor(values, dtype=dtype)
+        if device.type != "cuda":
+            return t.to(device)
+        return t.pin_memory().to(device, non_blocking=True)
+
+    def _stack_states(self, states, n_layer):
+        """Per-layer batched state of ``states`` (None = zero state): x_prev in fp32 (exact for the model dtype; the
+        layers cast it to theirs), the WKV state in fp32. Each layer's on its device (pipeline parallelism)."""
+        from rwkvserve.models.rwkv7.pipeline import layer_devices
+        cfg = self.vr.rwkv.config
+        C, N = cfg.n_embd, getattr(cfg, "head_size_a", 64)
+        H = cfg.dim_att // N if getattr(cfg, "dim_att", None) else C // N
+        devs = layer_devices(self.vr.rwkv) or [self.device] * n_layer
+        zeros = {}
+        out = []
+        for li in range(n_layer):
+            dev = devs[li]
+            zero = zeros.get(dev)
+            if zero is None:
+                zero = zeros[dev] = {"att_x_prev": torch.zeros(C, device=dev), "att_kv": torch.zeros(H, N, N, device=dev),
+                                     "ffn_x_prev": torch.zeros(C, device=dev)}
+            out.append({k: torch.stack([z if st is None else st[li][k].to(dev, torch.float32) for st in states])
+                        for k, z in zero.items()})
+        return out
+
+    def _final_pass(self, items):
+        """items: (x [1, T, C], lora mask [1, T], inject {layer: [1, T, C]}, lora spans [(start, n)], start state).
+        Runs every item from its state through its whole span and returns the final states, batched over
+        common-length segments: the shortest item ends the segment and leaves the batch."""
+        from rwkvserve.models.rwkv7.image_context import ImageContext
+
+        vr = self.vr
+        lora = vr.reader.lora
+        lens = [x.shape[1] for x, *_ in items]
+        rows = sorted(range(len(items)), key=lambda j: lens[j])
+        st = self._stack_states([items[j][4] for j in rows], vr.rwkv.config.n_layer)
+        out = [None] * len(items)
+        pos = 0
+        while rows:
+            seg = min(lens[rows[0]] - pos, max(1, self.pass_tokens // len(rows)))
+            end = pos + seg
+            x = torch.cat([items[j][0][:, pos:end] for j in rows])
+            inject = {layer: torch.cat([items[j][2][layer][:, pos:end] for j in rows]) for layer in items[0][2]}
+            mask, mask_any = None, False
+            if lora is not None:
+                mask = torch.cat([items[j][1][:, pos:end] for j in rows])
+                mask_any = any(s < end and s + n > pos for j in rows for s, n in items[j][3])
+            ctx = ImageContext(mask=mask, lora=lora, inject=inject, mask_any=mask_any)
+            with torch.autocast("cuda", enabled=False):
+                _, st = vr.rwkv.forward_from_embeddings_with_state(x, st, img=ctx, logits_to_keep=1)
+            pos = end
+            keep = [i for i, j in enumerate(rows) if lens[j] > pos]
+            if len(keep) < len(rows):
+                for i, j in enumerate(rows):
+                    if lens[j] == pos:
+                        out[j] = [{k: v[i].clone() for k, v in layer.items()} for layer in st]
+                rows = [rows[i] for i in keep]
+                if rows:
+                    sels = {}   # the index on every device holding states (pipeline parallelism: several)
+                    for layer in st:
+                        for v in layer.values():
+                            if v.device not in sels:
+                                sels[v.device] = self._to_device(keep, device=v.device)
+                    st = [{k: v.index_select(0, sels[v.device]) for k, v in layer.items()} for layer in st]
+        return out
+
+    def _assemble(self, keys, embeds, vecs):
+        """Input embeddings [1, T, C] and ImageContext of a key span (VisionReaderRWKV.assemble for any number of
+        image segments): prefix vectors as inputs only, image embeddings at image positions, the image-position
+        LoRA on the first look only (recipe.lora_skip_second), state-channel vectors at all image positions."""
+        from rwkvserve.models.rwkv7.image_context import ImageContext
+        x, mask, inject, spans = self._assemble_parts(keys, embeds, vecs)
+        return x, ImageContext(mask=mask, lora=self.vr.reader.lora, inject=inject, mask_any=bool(spans))
+
+    def _assemble_parts(self, keys, embeds, vecs):
+        """(x [1, T, C], LoRA mask [1, T], inject {layer: [1, T, C]}, LoRA spans [(start, n)]) of a key span; no
+        device sync (``_assemble`` wraps it in an ImageContext)."""
+        vr, r = self.vr, self.vr.recipe
+        dev, dtype = self.device, vr.rwkv.emb.weight.dtype
+        pieces, images, run = [], [], []
+        pos = j = 0
+
+        def flush():
+            nonlocal pos
+            if run:
+                pieces.append(vr.embed(self._to_device(run)))
+                pos += len(run)
+                run.clear()
+
+        for k in keys:
+            if isinstance(k, int):
+                run.append(k)
+                continue
+            flush()
+            if k[0] == "prefix":
+                pieces.append(vr.reader.prefix.to(dev, dtype))
+                pos += vr.reader.prefix.shape[0]
+            else:
+                e = embeds[j]
+                k2 = getattr(e, "k2", 0) if r.lora_skip_second and vr.two_look_k else 0
+                pieces.append(e.to(dtype))
+                images.append((pos, e.shape[0], e.shape[0] - k2, j))
+                pos += e.shape[0]
+                j += 1
+        flush()
+        x = torch.cat(pieces)[None]
+        T, C = x.shape[1], x.shape[2]
+        mask = torch.zeros(1, T, dtype=torch.bool, device=dev)
+        inject = {layer: torch.zeros(1, T, C, dtype=dtype, device=dev) for layer in vr.reader.state_layers}
+        spans = []
+        for s, n, n_lora, j in images:
+            mask[0, s:s + n_lora] = True
+            if n_lora > 0:
+                spans.append((s, n_lora))
+            for li, layer in enumerate(vr.reader.state_layers):
+                inject[layer][0, s:s + n] = vecs[li][j].to(dtype)
+        return x, mask, inject, spans
+
+    # ------------------------------------------------------------------ serving
+    def close(self) -> None:
+        """Stop the prefill batcher's thread (it holds this runner, and with it the model, while it runs); requests
+        waiting for an image prefill fail. The next prefill starts a new batcher (its statistics continue)."""
+        batcher, self._batcher = self._batcher, None
+        if batcher is not None:
+            batcher.close()
+            self._batch_stats = batcher.stats
+
+    @property
+    def batcher(self) -> "PrefillBatcher":
+        if self._batcher is None:
+            self._batcher = PrefillBatcher(self, linger=self.linger, use_stream=self.prefill_stream)
+            if getattr(self, "_batch_stats", None) is not None:   # after close(): the runner's totals go on
+                self._batcher.stats = self._batch_stats
+        return self._batcher
+
+    def prefill_end(self, rendered: Rendered) -> int:
+        """Where a request's runner prefill stops: the whole prompt but its last token when the text after the last
+        image is at most ``tail_tokens`` long (the engine then runs one token per request, and the requests that
+        leave a batch together prefill in one engine forward instead of one per distinct tail length; the image
+        context is a no-op at text positions, so this is the same computation), else the end of the last image."""
+        end, last = rendered.last_image_end, len(rendered.keys) - 1
+        return last if 0 < last - end <= self.tail_tokens else end
+
+    def job_size(self, job: PrefillJob) -> Tuple[int, int]:
+        """(images, final-pass positions) of a job, from the rendering (no image work)."""
+        keys = job.rendered.keys[job.start:job.stop]
+        images = positions = 0
+        for k in keys:
+            if isinstance(k, int):
+                positions += 1
+            elif k[0] == "prefix":
+                positions += k[1]
+        for ref in self._span_refs(job.rendered, job.start):
+            images += 1
+            positions += sum(self.image_positions(ref.size))
+        return images, positions
+
+    async def prefill_async(self, rendered: Rendered, start: int = 0, state=None, pixels=None, end=None):
+        """``prefill`` (up to keys[:end], default the last image) for a request handler: batched with the other
+        requests waiting at that moment (or, with batching off, one at a time in an executor thread)."""
+        job = PrefillJob(rendered, start, state, pixels, end)
+        if not self.batch_prefill:
+            loop = asyncio.get_running_loop()
+            return (await loop.run_in_executor(None, self.prefill_batch, [job]))[0]
+        return await asyncio.wrap_future(self.batcher.submit(job))
+
+
+class PrefillBatcher:
+    """Runs ``ReaderRunner.prefill_batch`` over the requests queued at that moment, in one worker thread.
+
+    On GPUs the batches run on their own CUDA stream; the returned states are complete (the stream is synchronised)
+    and recorded on the default stream, where the engine copies them into its slots, before the caller sees them.
+    A batch that raises is retried one request at a time, so a bad request fails alone."""
+
+    def __init__(self, runner: ReaderRunner, linger: float = 0.0, use_stream: bool = True):
+        self.runner = runner
+        self.linger = linger
+        self.use_stream = use_stream and runner.device.type == "cuda"
+        self._cv = threading.Condition()
+        self._queue: collections.deque = collections.deque()
+        self._thread: Optional[threading.Thread] = None
+        self._stream = None
+        self._streams = None   # pipeline parallelism: {device: side stream}
+        self._closed = False
+        self.stats = {"batches": 0, "jobs": 0, "images": 0, "max_jobs": 0, "seconds": 0.0}
+
+    def submit(self, job: PrefillJob) -> concurrent.futures.Future:
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        size = self.runner.job_size(job)
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("The image prefill batcher is closed")
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._loop, name="reader-prefill", daemon=True)
+                self._thread.start()
+            self._queue.append((job, future, size))
+            self._cv.notify()
+        return future
+
+    def close(self, timeout: float = 30.0) -> None:
+        """Stop the thread (after the batch it is running); queued requests fail."""
+        with self._cv:
+            self._closed = True
+            pending = list(self._queue)
+            self._queue.clear()
+            self._cv.notify_all()
+        for _, future, _ in pending:
+            if future.set_running_or_notify_cancel():
+                future.set_exception(RuntimeError("The image prefill batcher was closed"))
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout)
+
+    def _take(self):
+        with self._cv:
+            while not self._queue and not self._closed:
+                self._cv.wait()
+            if self._closed:
+                return None, 0
+        if self.linger:
+            time.sleep(self.linger)
+        runner, batch = self.runner, []
+        images = positions = 0
+        with self._cv:
+            while self._queue:
+                job, future, (n_img, n_pos) = self._queue[0]
+                if batch and (images + n_img > runner.batch_images or positions + n_pos > runner.batch_positions):
+                    break
+                self._queue.popleft()
+                if future.set_running_or_notify_cancel():   # False: the request went away while queued
+                    batch.append((job, future))
+                    images += n_img
+                    positions += n_pos
+        return batch, images
+
+    def _loop(self):
+        while True:
+            batch, images = self._take()
+            if batch is None:   # closed
+                return
+            if not batch:
+                continue
+            t0 = time.perf_counter()
+            self._run(batch)
+            stats = self.stats
+            stats["batches"] += 1
+            stats["jobs"] += len(batch)
+            stats["images"] += images
+            stats["max_jobs"] = max(stats["max_jobs"], len(batch))
+            stats["seconds"] += time.perf_counter() - t0
+
+    def _run(self, batch):
+        try:
+            states = self._prefill([job for job, _ in batch])
+        except BaseException as error:   # noqa: B902 - delivered to the waiting request(s)
+            if len(batch) == 1:
+                batch[0][1].set_exception(error)
+            else:
+                for item in batch:
+                    self._run([item])
+            return
+        for (_, future), state in zip(batch, states):
+            future.set_result(state)
+
+    def _prefill(self, jobs):
+        runner = self.runner
+        if not self.use_stream:
+            return runner.prefill_batch(jobs)
+        if len(runner.devices) > 1:
+            return self._prefill_devices(jobs, runner.devices)
+        device = runner.device
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=device)
+        consumer = torch.cuda.default_stream(device)
+        with torch.cuda.stream(self._stream):
+            # Inputs made on the engine's stream (start states from the State Cache, weights just loaded) must be
+            # complete before this stream reads them, and stay allocated until it has.
+            self._stream.wait_stream(consumer)
+            for job in jobs:
+                for layer in job.state or ():
+                    for t in layer.values():
+                        if t.device.type == "cuda":
+                            t.record_stream(self._stream)
+            states = runner.prefill_batch(jobs)
+            for state in states:
+                for layer in state:
+                    for t in layer.values():
+                        t.record_stream(consumer)
+        self._stream.synchronize()
+        return states
+
+    def _prefill_devices(self, jobs, devices):
+        """``_prefill`` with the model split across ``devices`` (pipeline parallelism): a side stream on each of
+        them, each tensor's stream handshake on its own device."""
+        if self._streams is None:
+            self._streams = {d: torch.cuda.Stream(device=d) for d in devices}
+        streams = self._streams
+        with contextlib.ExitStack() as stack:
+            for d in reversed(devices):   # the first device last: the current device inside, as with one device
+                stack.enter_context(torch.cuda.stream(streams[d]))
+            for d, stream in streams.items():
+                stream.wait_stream(torch.cuda.default_stream(d))
+            for job in jobs:
+                for layer in job.state or ():
+                    for t in layer.values():
+                        if t.device.type == "cuda":
+                            t.record_stream(streams[t.device])
+            states = self.runner.prefill_batch(jobs)
+            for state in states:
+                for layer in state:
+                    for t in layer.values():
+                        t.record_stream(torch.cuda.default_stream(t.device))
+        for stream in streams.values():
+            stream.synchronize()
+        return states
+
+
+def _parts(message):
+    """[(kind, value)]: ("text", str) or ("image", data URL)."""
+    content = message.content
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [("text", content)]
+    out = []
+    for part in content:
+        if part.type == "text":
+            out.append(("text", part.text))
+        else:
+            if part.image_url.region is not None:
+                raise ValueError("This vision model does not accept image regions")
+            out.append(("image", part.image_url.url))
+    return out
+
+
+def _merge(messages):
+    """Consecutive messages of one role become one turn (e.g. several user messages before a reply)."""
+    turns = []
+    for m in messages:
+        if m.role not in ("system", "user", "assistant"):
+            raise ValueError(f"Unsupported role: {m.role}")
+        parts = _parts(m)
+        if turns and turns[-1][0] == m.role:
+            turns[-1][1].extend(parts)
+        else:
+            turns.append((m.role, parts))
+    return turns

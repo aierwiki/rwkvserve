@@ -342,6 +342,10 @@ class StateCache:
         """
         self.model = model
         self.device = next(model.parameters()).device
+        # Pipeline parallelism: each layer's state goes back to its own device, the cached hidden state to the head's
+        from rwkvserve.models.rwkv7.pipeline import head_device, layer_devices
+        self.layer_devices = layer_devices(model)
+        self.output_device = head_device(model)
 
         if config is not None:
             self.config = config
@@ -386,7 +390,7 @@ class StateCache:
                     self.stats.total_hits += 1
                     self.stats.exact_hits += 1
                     state = self._clone_state_to_device(cached.state)
-                    output = cached.output.to(self.device)
+                    output = cached.output.to(self.output_device)
                     return len(tokens), state, output
                 else:
                     self.stats.total_misses += 1
@@ -402,7 +406,7 @@ class StateCache:
                         self.stats.prefix_hits += 1
 
                     state = self._clone_state_to_device(cached.state)
-                    output = cached.output.to(self.device)
+                    output = cached.output.to(self.output_device)
                     return cached_pos, state, output
                 else:
                     self.stats.total_misses += 1
@@ -572,7 +576,10 @@ class StateCache:
     def _clone_state_to_device(
         self, state: List[Dict[str, torch.Tensor]]
     ) -> List[Dict[str, torch.Tensor]]:
-        """Clone state to target device."""
+        """Clone state to target device (pipeline parallelism: each layer to its device)."""
+        if self.layer_devices is not None:
+            return [{key: tensor.to(dev).clone() for key, tensor in layer_state.items()}
+                    for layer_state, dev in zip(state, self.layer_devices)]
         device_state = []
         for layer_state in state:
             device_layer = {}

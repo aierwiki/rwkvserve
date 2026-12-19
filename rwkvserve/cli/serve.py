@@ -142,6 +142,33 @@ def stop_service(port: int = 8000, force: bool = False, verbose: bool = True) ->
         return 0
 
 
+def apply_gpu_ids(config: ModelConfig, gpu_ids: List[int], pp: int = 1) -> None:
+    """--gpus [--pp P]: the ids are taken P at a time, one model replica per group. One group: served in-process (one
+    id: that GPU; it used to be ignored and the model went to the default device, 2026-12-19; P ids: a pipeline over
+    them). Several groups: data parallel, one worker process per group."""
+    pp = max(1, int(pp or 1))
+    if not gpu_ids or len(gpu_ids) % pp:
+        raise ValueError(f"--gpus lists {len(gpu_ids)} GPU(s): not a multiple of --pp {pp}")
+    config.pp_size = pp
+    config.pp_devices = None
+    if len(gpu_ids) == pp:
+        config.gpu_ids = None
+        if pp == 1:
+            config.device = f"cuda:{gpu_ids[0]}"
+        else:
+            config.pp_devices = [f"cuda:{g}" for g in gpu_ids]
+            config.device = config.pp_devices[0]
+    else:
+        config.gpu_ids = list(gpu_ids)
+
+
+def parse_pp_layers(text: Optional[str]) -> Optional[List[int]]:
+    """--pp-layers "30,31" -> [30, 31] (layers per pipeline stage)."""
+    if not text:
+        return None
+    return [int(x) for x in text.split(",") if x.strip()]
+
+
 def main():
     """Entry point for rwkvserve command (multi-model support)."""
     parser = argparse.ArgumentParser(
@@ -165,6 +192,10 @@ Option 3: Config file
 Option 4: Data parallel (multi-GPU)
   rwkvserve --model model1:/path/to/model1 --gpus 0,1,2,3
 
+Option 5: Pipeline parallel (one model's layers across GPUs: models larger than one GPU)
+  rwkvserve --model big:/path/to/13b.pth --gpus 0,1 --pp 2
+  rwkvserve --model big:/path/to/13b.pth --gpus 0,1,2,3 --pp 2      # 2 data-parallel workers x 2 stages
+
 ========== Model format ==========
 
 --model argument format: name:path[:device]
@@ -181,10 +212,32 @@ Use --gpus to enable data-parallel inference:
   rwkvserve --model model1:/path/to/model1 --gpus 0,1,2,3
 
 Features:
-  - Single API service
-  - Automatic request distribution across GPUs
-  - Load balancing: least-connections strategy
-  - Independent State Cache per GPU
+  - Single API service; one worker process per GPU, each serving the whole model
+    (text models with their LoRA adapters, vision reader checkpoints)
+  - Load balancing: least outstanding requests (ties round-robin); the next turn of a
+    conversation goes to the GPU whose State Cache holds it, unless that GPU is much busier
+  - Independent State Cache per GPU (--max-cache-memory is per worker)
+  - GPU ids are CUDA ordinals as this process sees them (after CUDA_VISIBLE_DEVICES);
+    a single id serves on that GPU in-process
+  - GET /dp/stats: per-worker load and liveness; /health reports dead workers
+  - CPU threads per worker: min(4, cores // workers) unless OMP_NUM_THREADS or
+    --dp-worker-threads says otherwise (one thread per core in every worker oversubscribes the
+    CPU: the kernel-launching Python loops starve and the GPUs idle)
+
+========== Pipeline parallel mode ==========
+
+Use --pp N to split each model's layers across N GPUs in one process:
+  rwkvserve --model big:/path/to/model --pp 2                 # cuda:0, cuda:1
+  rwkvserve --model big:/path/to/model --gpus 2,3 --pp 2      # cuda:2, cuda:3
+  rwkvserve --model big:/path/to/model --gpus 0,1,2,3 --pp 2  # 2 workers x 2 stages
+
+  - Contiguous layer ranges per GPU, balanced by parameter bytes (--pp-layers 30,31 to set
+    them); embedding (and a vision reader's tower and reader) on the first GPU, head on the last
+  - Each layer's recurrent state stays on its GPU; only the hidden state and v_first cross a
+    boundary (two small copies per stage per step). Outputs equal one GPU's bit for bit
+  - Capacity, not speed: the stages run one after the other (see the README)
+  - Works with continuous batching, chunked prefill, the State Cache, LoRA adapters, vision
+    reader checkpoints and --cuda-graph (one graph per stage and batch size)
 
 ========== API endpoints ==========
 
@@ -317,6 +370,39 @@ Features:
         default=512,
         help="Chunked prefill block size (default: 512). Controls peak memory for long prompts",
     )
+    runtime_group.add_argument(
+        "--pp",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Pipeline parallelism: split each model's layers across N GPUs in one process (models larger than one "
+             "GPU; outputs bit-identical to one GPU). Without --gpus: N consecutive GPUs from the model's device "
+             "(cuda:0..N-1). With --gpus: the ids are taken N at a time, one data-parallel worker per group "
+             "(--gpus 0,1,2,3 --pp 2: 2 workers x 2 stages). Default 1",
+    )
+    runtime_group.add_argument(
+        "--pp-layers",
+        type=str,
+        default=None,
+        metavar="N1,N2,...",
+        help="Layers per pipeline stage, e.g. 30,31 (default: balanced by parameter bytes, the embedding on the "
+             "first GPU and the head on the last)",
+    )
+    runtime_group.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Replay CUDA graphs for decode steps (captured at startup; CUDA only, off by default; with --pp one "
+             "graph per stage and batch size)",
+    )
+    runtime_group.add_argument(
+        "--cuda-graph-sizes",
+        type=str,
+        default=None,
+        metavar="1,2,4,...|all",
+        help="Captured decode batch sizes (default: 1-8, then steps of 8/16/32 up to --max-batch-size); "
+             "a batch is padded to the next size (not bit-identical to eager decoding), larger batches run "
+             "eagerly. 'all': every size up to --max-batch-size (bit-identical; ~0.1 s capture per size)",
+    )
 
     server_group = parser.add_argument_group("Server arguments")
     server_group.add_argument(
@@ -341,8 +427,17 @@ Features:
         "--gpus",
         type=str,
         default=None,
-        help="Data parallel mode: GPU ID list (e.g. 0,1,2,3). "
-             "Automatically distributes requests across GPUs",
+        help="Data parallel mode: GPU ID list (e.g. 0,1,2,3), one worker process per GPU; requests go to the "
+             "worker with the fewest in flight (a conversation stays on its GPU). One id: serve on that GPU",
+    )
+    server_group.add_argument(
+        "--dp-worker-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="CPU threads (PyTorch intra-op) per data-parallel worker. Default: RWKVSERVE_DP_WORKER_THREADS, else "
+             "OMP_NUM_THREADS if set, else min(4, usable cores // workers). Each worker's PyTorch would otherwise "
+             "start one thread per core and N workers oversubscribe the CPU (2 GPUs ran at 0.42x one GPU)",
     )
     server_group.add_argument(
         "--stop",
@@ -409,14 +504,29 @@ Features:
     else:
         default_device = args.device
 
+    if args.pp < 1:
+        parser.error("--pp must be at least 1")
+    try:
+        pp_layers = parse_pp_layers(args.pp_layers)
+    except ValueError:
+        parser.error(f"--pp-layers takes comma-separated layer counts, got {args.pp_layers!r}")
+    if pp_layers is not None and len(pp_layers) != args.pp:
+        parser.error(f"--pp-layers gives {len(pp_layers)} stage sizes for --pp {args.pp}")
+
     gpu_ids = None
     if args.gpus:
         gpu_ids = [int(g.strip()) for g in args.gpus.split(",")]
         if len(gpu_ids) < 1:
             print("Error: --gpus requires at least one GPU")
             return 1
-        print(f"\nData parallel mode: {len(gpu_ids)} GPU(s)")
+        if len(gpu_ids) % args.pp:
+            parser.error(f"--gpus lists {len(gpu_ids)} GPU(s): not a multiple of --pp {args.pp}")
+        if len(gpu_ids) > args.pp:
+            print(f"\nData parallel mode: {len(gpu_ids) // args.pp} worker(s)"
+                  + (f" x {args.pp} pipeline stages" if args.pp > 1 else ""))
         print(f"  GPU IDs: {gpu_ids}")
+    if args.pp > 1:
+        print(f"Pipeline parallel mode: {args.pp} stages per model replica")
 
     model_configs = []
 
@@ -503,18 +613,34 @@ Features:
 
     if gpu_ids and any(config.device.partition(":")[0] == "npu" for config in model_configs):
         parser.error("--gpus selects CUDA data parallelism and cannot be used with Ascend models")
+    if args.pp > 1 and any(config.device.partition(":")[0] == "npu" for config in model_configs):
+        parser.error("--pp runs on CUDA/ROCm GPUs and cannot be used with Ascend models")
 
     for config in model_configs:
         if args.max_batch_size > 1:
             config.max_batch_size = args.max_batch_size
         config.prefill_chunk_size = args.prefill_chunk_size
+        if args.cuda_graph:
+            from rwkvserve.inference.cuda_graph import parse_sizes
+            config.cuda_graph = True
+            config.cuda_graph_sizes = parse_sizes(args.cuda_graph_sizes)
 
+        if args.pp > 1 or pp_layers:
+            config.pp_size = args.pp
+            config.pp_layers = pp_layers
         if gpu_ids:
-            config.gpu_ids = gpu_ids
+            try:   # a model file's pp settings hold unless --pp is given
+                apply_gpu_ids(config, gpu_ids, args.pp if args.pp > 1 else config.stages)
+            except ValueError as error:
+                parser.error(str(error))
 
         if lora_specs:
             config.enable_lora = True
             config.lora_modules = lora_specs
+        if args.dp_worker_threads is not None:
+            if args.dp_worker_threads < 1:
+                parser.error("--dp-worker-threads must be at least 1")
+            config.dp_worker_threads = args.dp_worker_threads
 
     api_keys = args.api_keys or []
     log_requests = args.log_requests
@@ -533,7 +659,9 @@ Features:
         print(f"  {i}. {config.name}")
         print(f"     Path: {config.path}")
         if config.is_data_parallel:
-            print(f"     Mode: data parallel (GPUs: {config.gpu_ids})")
+            print(f"     Mode: data parallel (GPUs: {config.gpu_groups if config.stages > 1 else config.gpu_ids})")
+        elif config.stages > 1:
+            print(f"     Mode: pipeline parallel ({', '.join(config.pipeline_devices)})")
         else:
             print(f"     Device: {config.device}")
     if args.enable_lora and lora_specs:

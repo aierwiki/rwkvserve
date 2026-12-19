@@ -1,158 +1,111 @@
 """
-Data-Parallel Chat Service - Wraps DataParallelEngine
+Data-Parallel Chat / Completion Services - Wrap DataParallelEngine
 
-Provides the same interface as AsyncChatCompletionService while
-using DataParallelEngine for multi-GPU parallel inference,
-transparent to the upper API layer.
+Same interface as AsyncChatCompletionService / AsyncCompletionService (and ReaderChatService for vision reader
+checkpoints): the request object goes to one worker unchanged, the worker's own service answers it, and the answer
+comes back as the single-device server would give it: a response, an ErrorResponse (HTTP 400) for a request the
+service rejects, an exception (HTTP 500) for a request that failed, or a stream of server-sent-event strings.
+
+Streaming (2026-12-19): the service waits for the worker's first event before returning the stream, so a request the
+worker rejects (bad parameters, an invalid image) is an ErrorResponse here too, not an empty 200 stream, and a failure
+before the first chunk is an exception, not a hang.
 """
 
-import asyncio
-from typing import Any, Optional, Dict, List, AsyncGenerator
+from typing import Any, AsyncGenerator, Dict, Optional, Union
 
 from rwkvserve.api.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
-    ChatCompletionResponseChoice,
-    ChatCompletionResponseStreamChoice,
-    ChatCompletionStreamResponse,
-    ChatMessage,
-    DeltaMessage,
-    UsageInfo,
+    CompletionRequest,
+    CompletionResponse,
+    ErrorResponse,
 )
+from rwkvserve.engine.data_parallel import DataParallelEngine, WorkerError
 
 
-class DataParallelChatService:
-    """
-    Data-parallel chat service wrapping DataParallelEngine.
+def _response(result: Dict[str, Any], response_cls):
+    if isinstance(result, dict) and result.get("object") == "error":
+        return ErrorResponse(**result)
+    return response_cls(**result)
 
-    Provides the same interface as other ChatService implementations.
-    """
-    
+
+async def _open_stream(stream: AsyncGenerator, response_cls):
+    """The response of a streaming request: the stream (its first event already received), or the ErrorResponse the
+    worker answered with."""
+    try:
+        first = await stream.__anext__()
+    except StopAsyncIteration:
+        raise WorkerError("The worker ended the stream without any event") from None
+    if isinstance(first, dict):
+        await stream.aclose()
+        return _response(first, response_cls)
+    return _chain(first, stream)
+
+
+async def _chain(first: str, stream: AsyncGenerator) -> AsyncGenerator[str, None]:
+    try:
+        yield first
+        async for chunk in stream:
+            yield chunk
+    finally:
+        await stream.aclose()   # a client that went away aborts the request in its worker
+
+
+class _DataParallelService:
+    def __init__(self, engine: DataParallelEngine, model_name: str):
+        self.engine = engine
+        self.model_name = model_name
+
+    @property
+    def _started(self) -> bool:
+        return self.engine.is_running
+
+    async def ensure_started(self):
+        """Ensure the engine has been started (idempotent; shared by the chat and completion services)."""
+        if not await self.engine.start():
+            raise RuntimeError(f"Data-parallel engine failed to start: {self.engine.last_error}")
+
+    async def start(self):
+        await self.ensure_started()
+
+    async def shutdown(self):
+        """Shut down the engine (idempotent)."""
+        await self.engine.shutdown()
+
+
+class DataParallelChatService(_DataParallelService):
+    """Chat completions on a DataParallelEngine (text models and vision reader checkpoints)."""
+
     def __init__(
         self,
-        engine: "DataParallelEngine",
-        tokenizer: Any,
-        model_name: str,
+        engine: DataParallelEngine,
+        tokenizer: Any = None,
+        model_name: str = "",
+        supports_images: bool = False,
     ):
-        self.engine = engine
+        super().__init__(engine, model_name)
         self.tokenizer = tokenizer
-        self.model_name = model_name
-        self._started = False
-    
-    async def ensure_started(self):
-        """Ensure the engine has been started."""
-        if not self._started:
-            success = await self.engine.start()
-            if not success:
-                raise RuntimeError("Data-parallel engine failed to start")
-            self._started = True
-    
+        self.supports_images = supports_images   # the API server lets image content through to readers only
+
     async def create_chat_completion(
         self,
         request: ChatCompletionRequest,
-    ) -> ChatCompletionResponse:
-        """Create a non-streaming chat completion."""
+    ) -> Union[ChatCompletionResponse, ErrorResponse, AsyncGenerator[str, None]]:
+        """Create a chat completion (an SSE generator when request.stream)."""
         await self.ensure_started()
-        
-        request_dict = {
-            "model": request.model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
-            "top_p": request.top_p,
-            "max_tokens": request.max_tokens or 1024,
-            "stream": False,
-        }
-        
-        if request.stop:
-            request_dict["stop"] = request.stop
-        if request.presence_penalty:
-            request_dict["presence_penalty"] = request.presence_penalty
-        if request.frequency_penalty:
-            request_dict["frequency_penalty"] = request.frequency_penalty
-        
-        result = await self.engine.generate(**request_dict)
-        
-        if isinstance(result, dict):
-            return ChatCompletionResponse(**result)
-        elif isinstance(result, ChatCompletionResponse):
-            return result
-        
-        content = str(result)
-        prompt = self.tokenizer.apply_chat_template(
-            self._format_messages(request.messages),
-            add_generation_prompt=True,
-            tokenize=False,
-        )
-        prompt_tokens = len(self.tokenizer.encode(prompt))
-        completion_tokens = len(self.tokenizer.encode(content))
-        
-        return ChatCompletionResponse(
-            id=f"chatcmpl-dp-{id(result)}",
-            model=request.model,
-            choices=[
-                ChatCompletionResponseChoice(
-                    index=0,
-                    message=ChatMessage(role="assistant", content=content),
-                    finish_reason="stop",
-                )
-            ],
-            usage=UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            ),
-        )
-    
-    async def create_chat_completion_stream(
+        if request.stream:
+            return await _open_stream(self.engine.generate_stream(request), ChatCompletionResponse)
+        return _response(await self.engine.generate(request), ChatCompletionResponse)
+
+
+class DataParallelCompletionService(_DataParallelService):
+    """Text completions on a DataParallelEngine."""
+
+    async def create_completion(
         self,
-        request: ChatCompletionRequest,
-    ) -> AsyncGenerator[ChatCompletionStreamResponse, None]:
-        """Create a streaming chat completion."""
+        request: CompletionRequest,
+    ) -> Union[CompletionResponse, ErrorResponse, AsyncGenerator[str, None]]:
         await self.ensure_started()
-        
-        request_dict = {
-            "model": request.model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
-            "top_p": request.top_p,
-            "max_tokens": request.max_tokens or 1024,
-            "stream": True,
-        }
-        
-        if request.stop:
-            request_dict["stop"] = request.stop
-        if request.presence_penalty:
-            request_dict["presence_penalty"] = request.presence_penalty
-        if request.frequency_penalty:
-            request_dict["frequency_penalty"] = request.frequency_penalty
-        
-        async for chunk in self.engine.generate_stream(**request_dict):
-            if isinstance(chunk, dict):
-                yield ChatCompletionStreamResponse(**chunk)
-            elif isinstance(chunk, ChatCompletionStreamResponse):
-                yield chunk
-            else:
-                content = str(chunk)
-                yield ChatCompletionStreamResponse(
-                    id=f"chatcmpl-dp-stream",
-                    model=request.model,
-                    choices=[
-                        ChatCompletionResponseStreamChoice(
-                            index=0,
-                            delta=DeltaMessage(content=content),
-                            finish_reason=None,
-                        )
-                    ],
-                )
-    
-    def _format_messages(self, messages: List[ChatMessage]) -> List[Dict[str, str]]:
-        return [
-            {"role": msg.role, "content": msg.content}
-            for msg in messages
-        ]
-    
-    async def shutdown(self):
-        """Shut down the engine."""
-        if self._started:
-            await self.engine.shutdown()
-            self._started = False
+        if request.stream:
+            return await _open_stream(self.engine.complete_stream(request), CompletionResponse)
+        return _response(await self.engine.complete(request), CompletionResponse)

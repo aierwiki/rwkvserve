@@ -2,6 +2,15 @@
 #include <assert.h>
 #include "ATen/ATen.h"
 
+// Built once per package and head size with -DRWKV_OP_NS=<name> (see wkv_loader.py): everything below lives in
+// that C++ namespace, so several builds (other head sizes, other packages' copies of the official kernels) can be
+// loaded into one process without their symbols interposing.
+#ifndef RWKV_OP_NS
+#error "compile with -DRWKV_OP_NS=<namespace>"
+#endif
+
+namespace RWKV_OP_NS {
+
 template <typename F>
 __global__ void kernel_forward(const int B, const int T, const int C, const int H,
                                float *__restrict__ _state, const F *__restrict__ const _r, const F *__restrict__ const _w, const F *__restrict__ const _k, const F *__restrict__ const _v, const F *__restrict__ const _a, const F *__restrict__ const _b,
@@ -54,24 +63,26 @@ __global__ void kernel_forward(const int B, const int T, const int C, const int 
 }
 
 template <typename scalar_t>
-void cuda_forward_template(int B, int T, int C, int H, float *state, scalar_t *r, scalar_t *w, scalar_t *k, scalar_t *v, scalar_t *a, scalar_t *b, scalar_t *y)
+void cuda_forward_template(int B, int T, int C, int H, float *state, scalar_t *r, scalar_t *w, scalar_t *k, scalar_t *v, scalar_t *a, scalar_t *b, scalar_t *y, cudaStream_t stream)
 {
     assert(H*_N_ == C);
     // B > 1 is now supported
-    kernel_forward<scalar_t><<<dim3(B * H), dim3(_N_)>>>(B, T, C, H, state, r, w, k, v, a, b, y);
+    kernel_forward<scalar_t><<<dim3(B * H), dim3(_N_), 0, stream>>>(B, T, C, H, state, r, w, k, v, a, b, y);
 }
 
-void cuda_forward_fp16(int B, int T, int C, int H, float *state, at::Half *r, at::Half* w, at::Half *k, at::Half *v, at::Half *a, at::Half *b, at::Half *y)
+void cuda_forward_fp16(int B, int T, int C, int H, float *state, at::Half *r, at::Half* w, at::Half *k, at::Half *v, at::Half *a, at::Half *b, at::Half *y, cudaStream_t stream)
 {
-    cuda_forward_template<at::Half>(B, T, C, H, state, r, w, k, v, a, b, y);
+    cuda_forward_template<at::Half>(B, T, C, H, state, r, w, k, v, a, b, y, stream);
 }
 
-void cuda_forward_bf16(int B, int T, int C, int H, float *state, at::BFloat16 *r, at::BFloat16* w, at::BFloat16 *k, at::BFloat16 *v, at::BFloat16 *a, at::BFloat16 *b, at::BFloat16 *y)
+void cuda_forward_bf16(int B, int T, int C, int H, float *state, at::BFloat16 *r, at::BFloat16* w, at::BFloat16 *k, at::BFloat16 *v, at::BFloat16 *a, at::BFloat16 *b, at::BFloat16 *y, cudaStream_t stream)
 {
-    cuda_forward_template<at::BFloat16>(B, T, C, H, state, r, w, k, v, a, b, y);
+    cuda_forward_template<at::BFloat16>(B, T, C, H, state, r, w, k, v, a, b, y, stream);
 }
 
-void cuda_forward_fp32(int B, int T, int C, int H, float *state, float *r, float* w, float *k, float *v, float *a, float *b, float *y)
+void cuda_forward_fp32(int B, int T, int C, int H, float *state, float *r, float* w, float *k, float *v, float *a, float *b, float *y, cudaStream_t stream)
 {
-    cuda_forward_template<float>(B, T, C, H, state, r, w, k, v, a, b, y);
+    cuda_forward_template<float>(B, T, C, H, state, r, w, k, v, a, b, y, stream);
 }
+
+}  // namespace RWKV_OP_NS

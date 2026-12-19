@@ -280,11 +280,13 @@ async def lifespan(app: FastAPI):
     print("Shutting down API server...")
     
     if model_manager:
+        done = set()   # a model with LoRA aliases is listed under several names
         for model_name, loaded_model in model_manager.models.items():
-            if loaded_model.is_data_parallel:
-                print(f"Stopping data-parallel engine: {model_name}")
-                if hasattr(loaded_model.chat_service, "shutdown"):
-                    await loaded_model.chat_service.shutdown()
+            if id(loaded_model) in done:
+                continue
+            done.add(id(loaded_model))
+            print(f"Stopping {'data-parallel ' if loaded_model.is_data_parallel else ''}engine: {model_name}")
+            await loaded_model.shutdown()
 
 
 def create_app(
@@ -298,6 +300,7 @@ def create_app(
     dtype: Optional[str] = None,
     reasoning_parser=None,
     vision_runners: Optional[Dict[str, Any]] = None,
+    reader_runners: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
     """
     Create the FastAPI application (supports multi-model deployment).
@@ -312,6 +315,7 @@ def create_app(
         model_name: Model name (legacy interface).
         dtype: Data type (legacy interface).
         vision_runners: Already loaded ordered-image runners, keyed by model name.
+        reader_runners: Already loaded vision reader runners (``ReaderRunner``), keyed by model name.
 
     Returns:
         FastAPI application instance.
@@ -339,7 +343,7 @@ def create_app(
             dtype=dtype,
         )]
     
-    if not models and not vision_runners:
+    if not models and not vision_runners and not reader_runners:
         raise ValueError("At least one model configuration is required")
     
     app = FastAPI(
@@ -369,11 +373,13 @@ def create_app(
     print("=" * 60)
     print("Initializing RWKV models...")
     print("=" * 60)
-    print(f"Models to load: {len(models or ()) + len(vision_runners or {})}")
+    print(f"Models to load: {len(models or ()) + len(vision_runners or {}) + len(reader_runners or {})}")
 
     model_manager.load_models(models or [])
     for name, runner in (vision_runners or {}).items():
         model_manager.register_vision_runner(name, runner)
+    for name, runner in (reader_runners or {}).items():
+        model_manager.register_reader_runner(name, runner)
     
     print("=" * 60)
     print(f"All models loaded ({len(model_manager)} total)")
@@ -411,11 +417,23 @@ def create_app(
             health_info["state_cache"] = cache_stats
         
         dp_models = []
+        dead = {}
+        pipelines = {name: m.pipeline.describe() for name, m in model_manager.models.items()
+                     if m.pipeline is not None}
+        if pipelines:   # in-process pipeline parallelism: the stage devices and layers of each split model
+            health_info["pipeline_models"] = pipelines
         for name, loaded_model in model_manager.models.items():
             if loaded_model.is_data_parallel:
                 dp_models.append(name)
+                stats = loaded_model.data_parallel_engine.get_stats()
+                gone = [w["rank"] for w in stats["workers"] if not w["alive"]]
+                if gone and stats["state"] == "running":
+                    dead[name] = gone
         if dp_models:
             health_info["data_parallel_models"] = dp_models
+        if dead:   # a worker died: its GPU serves nothing until the server restarts
+            health_info["status"] = "degraded"
+            health_info["data_parallel_dead_workers"] = dead
         
         return health_info
     

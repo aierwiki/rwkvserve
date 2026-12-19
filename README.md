@@ -16,7 +16,8 @@
 - **State Cache** — Trie-based prefix-level state caching for accelerated repeated-prefix inference
 - **LoRA Adapter** — Load LoRA adapters and serve them online (vLLM-style `--enable-lora --lora-modules name=path`)
 - **Reasoning Output** — Thinking mode support (`<think>...</think>`), separates reasoning from the final answer via `reasoning_content` field
-- **Data Parallel** — Multi-GPU data-parallel inference with automatic load balancing
+- **Data Parallel** — One worker process per GPU (text models with their LoRA adapters, vision reader checkpoints); requests go to the worker with the fewest in flight, and the next turn of a conversation stays on the GPU whose State Cache holds it (`/dp/stats`; check a box with `benchmarks/dp_check.py`)
+- **Pipeline Parallel** — One model's layers split across several GPUs in one process (`--pp N`), for models larger than one GPU; outputs bit-identical to one GPU; combines with data parallelism (`--gpus 0,1,2,3 --pp 2`), the State Cache, LoRA, vision readers and CUDA graphs (check a box with `benchmarks/pp_check.py`)
 - **Multi-Model** — Serve multiple models simultaneously, auto-routed by the `model` field
 - **Structured Output** — JSON Schema enforcement for constrained generation
 - **vLLM-style Python API** — `LLM.generate()` for offline batch inference with Continuous Batching over arbitrary number of prompts
@@ -57,7 +58,64 @@ rwkvserve \
 
 # Data parallel (multi-GPU)
 rwkvserve --model model1:/path/to/model1 --gpus 0,1,2,3
+
+# Pipeline parallel: one model's layers on two GPUs (models larger than one GPU)
+rwkvserve --model big:/path/to/rwkv7-13.3b.pth --gpus 0,1 --pp 2 --dtype bf16
+
+# Both: two data-parallel workers, each splitting the model over two GPUs
+rwkvserve --model big:/path/to/rwkv7-13.3b.pth --gpus 0,1,2,3 --pp 2 --dtype bf16
 ```
+
+### Multi-GPU serving
+
+**Data parallelism** (`--gpus 0,1,...`): one worker process per GPU, each serving the whole model with its own engine
+and State Cache; requests go to the worker with the fewest in flight, the next turn of a conversation to the worker
+that holds it. Each worker runs `min(4, usable cores // workers)` CPU threads (PyTorch intra-op) unless
+`OMP_NUM_THREADS`, `RWKVSERVE_DP_WORKER_THREADS` or `--dp-worker-threads` says otherwise: a spawned worker's PyTorch
+would start one thread per core, N workers then oversubscribe the CPU and their kernel-launching loops starve (2 x RTX
+5090, 28 cores, 1.5B: 0.42x one GPU with 28 threads per worker, 1.52x with 4; outputs unchanged).
+
+**Pipeline parallelism** (`--pp N`): the model's layers are cut into N contiguous stages, one per GPU, in one process
+(`rwkvserve/models/rwkv7/pipeline.py`).
+- Placement: stages balanced by parameter bytes (`--pp-layers 30,31` sets them); the embedding, and a vision reader's
+  tower, reader and prefix vectors, on the first GPU; `ln_out` and the head on the last. The model is loaded on the
+  CPU and each part moved to its GPU, so it never has to fit on one.
+- State: each layer's recurrent state (att_x_prev, att_kv, ffn_x_prev) lives on that layer's GPU: the continuous
+  batcher keeps one state pool per stage with the same slot layout; State Cache entries (on the CPU) load layer by
+  layer onto their GPUs. Only the hidden state `x` and `v_first` (layer 0's value, read by every later layer) cross a
+  boundary: two `[batch, tokens, n_embd]` copies per boundary per step, asynchronous, no host sync.
+- Exactness: the same kernels on the same values and shapes as on one GPU, so greedy outputs are bit-identical to one
+  GPU of the same model (CPU tests compare bitwise; `benchmarks/pp_check.py` checks it on GPUs).
+- Covered: prefill, chunked prefill, continuous batching, decode, the State Cache (save and restore across GPUs), LoRA
+  adapters (merged after the split, on each layer's own GPU), vision reader checkpoints (image contexts are mirrored on
+  each stage: the state-channel injections of later layers, the image-position LoRA of that stage's layers; the
+  reader's question pass gets every layer's output back on the first GPU; the image prefill thread gets a side stream on
+  every GPU), and `--cuda-graph`: one graph per stage and batch size, replayed in stage order with the boundary copies
+  between them (a captured graph cannot span devices; same results as eager).
+- With `--gpus`: the ids are taken N at a time, one data-parallel worker per group; each worker sees its group as
+  `cuda:0..N-1` (`CUDA_VISIBLE_DEVICES` in group order, ordinals as this process sees them).
+- Not supported: the older `rwkv7_vision` checkpoints (one device), the legacy decode layout
+  (`RWKVSERVE_LEGACY_DECODE=1`), Ascend.
+
+Capacity, not speed: the stages run one after the other, so one stream decodes at about one GPU's speed (the same
+total work, plus the boundary copies) while each GPU holds 1/N of the weights and states. Prefill of a long prompt
+overlaps a little on its own: chunk k+1's first stage only depends on the first stage's state after chunk k, so the
+host can queue it while chunk k's later stages still run. Making decode overlap across GPUs needs two decode batches
+in flight ("virtual engines", as vLLM's pipeline parallelism does): while batch A runs on GPU 1, batch B runs on GPU 0;
+that means asynchronous sampling (tokens copied back on an event instead of `.tolist()` after every step), the compact
+slot moves deferred until a batch's step has finished, per-batch slot offsets in the CUDA graphs, and the scheduler
+alternating between the two batches. Splitting one decode batch into micro-batches inside a step is not enough: decode
+is bound by reading the weights, and each micro-batch reads them again (13.3B on 2 x 5090: an estimated 7 ms per stage
+per micro-batch, 13.3 GB at 1.8 TB/s), so it only pays at batch sizes where a step is compute-bound. Neither is implemented yet.
+
+Tensor parallelism (not implemented; a possible later step for single-stream latency): every layer's matmuls split
+across the GPUs. For RWKV-7 the time mix splits by heads: each GPU holds the receptance/key/value rows and the LoRA
+outputs (w, a, v, g) of its heads, runs the WKV kernel and the per-head group norm on its heads only (the recurrent
+state `att_kv` splits by head with them, no communication inside the recurrence), and the output projection is
+row-parallel (one all-reduce); the token shift and `x_prev` need the full `x`, which every GPU has after the
+all-reduce. The channel mix is the usual MLP split: `key` column-parallel (the 4 x n_embd hidden units split), relu^2
+local, `value` row-parallel (one all-reduce). Two all-reduces per layer per step, so it needs NVLink-class bandwidth to
+win; v_first splits by head like v.
 
 ### 2. Serve with LoRA Adapter
 
@@ -168,6 +226,14 @@ rwkvserve-infer --model ./vision-model --device cuda --image photo.jpg --prompt 
 
 The API accepts ordered inline image data URLs in `/v1/chat/completions`. Vision requests use single-turn, non-streaming greedy generation. Select `--device npu` on a compatible Ascend installation.
 
+### Vision reader checkpoints (`rwkv7_vision_reader`)
+
+Directories exported by `python -m rwkvtune.vision.reader.export` (frozen official RWKV-7 `.pth`, frozen Qwen3.5 vision tower, trained question-first reader) load with the same `--model-path`; the `.pth` needs no `config.json`. The reader prefills each image segment once into the RWKV state (in a worker thread); the rest of the prompt and decoding run in the normal continuous-batching engine, so sampling, streaming, `stop`, `n`, `max_tokens` and `--enable-reasoning` work as for text models. The state after every prompt is cached (keys: token ids plus image content hashes), so the next turn of a conversation only prefills its new messages. Text-only requests are plain RWKV requests (bit-identical to the base model). Image regions and choice scores are not supported.
+
+Concurrent requests share their image prefills: the requests waiting at a moment are prefilled as one batch (one tower call, the reader passes in a few groups of similar length, the final RWKV pass over common-length segments so every state ends exactly at its own prompt) in a worker thread, on its own CUDA stream so it overlaps the engine's decoding. `RWKVSERVE_READER_BATCH=0` returns to one prefill at a time, `RWKVSERVE_READER_STREAM=0` keeps the batches on the default stream. `benchmarks/decode_bench.py --reader DIR --images FILE.parquet` measures requests/s and latency at several concurrency levels through the API.
+
+Trained: one image in the first user message (text before the image: the reader sees the question; image first: it does not), text-only later turns. Served but **not trained yet**: several images in one message, images in later turns, system messages, and thinking mode (`"chat_template_kwargs": {"enable_thinking": true}`; the model has not learned to close its thinking). Direct answers are the default.
+
 ### Visual regions
 
 A registered vision runner with region support accepts an optional `image_url.region` in `/v1/chat/completions`. Use `[left, top, right, bottom]` coordinates normalized to the full image, for example `[0.25, 0.5, 0.5, 0.75]`, alongside the inline image `url`. The runner encodes the full image and selects the visual features inside the requested region. Multiple parts can refer to the same inline image with different regions.
@@ -200,11 +266,26 @@ Runtime:
   --dtype {fp32,fp16,bf16}    Model precision
   --max-batch-size N          Max batch size (default: 32)
   --prefill-chunk-size N      Chunked prefill block size (default: 512)
+  --cuda-graph                Replay CUDA graphs for decode steps (captured at startup; off by default;
+                              with --pp one graph per stage and batch size)
+  --pp N                      Pipeline parallelism: each model's layers split across N GPUs in one process
+                              (default 1). Without --gpus: N consecutive GPUs from the model's device; with
+                              --gpus: the ids N at a time, one data-parallel worker per group
+  --pp-layers N1,N2,...       Layers per pipeline stage (default: balanced by parameter bytes)
+  --cuda-graph-sizes LIST     Captured decode batch sizes (default: 1-8, then steps of 8/16/32 up to
+                              --max-batch-size); a batch pads to the next size, larger ones run eagerly.
+                              Padding changes the matmul shapes, so padded steps are not bit-identical to
+                              eager decoding; "all" captures every size 1..--max-batch-size (bit-identical,
+                              longer startup: ~0.1 s per size; the graphs share one output buffer)
 
 Server:
   --host HOST                 Listen address (default: 0.0.0.0)
   --port PORT                 Listen port (default: 8000)
-  --gpus IDS                  Data-parallel GPU list (e.g. 0,1,2,3)
+  --gpus IDS                  Data-parallel GPU list (e.g. 0,1,2,3): one worker process per GPU (per group
+                              of --pp GPUs), least outstanding requests + conversation affinity; one id
+                              (one group) = serve on that GPU (those GPUs) in-process
+  --dp-worker-threads N       CPU threads per data-parallel worker (default: OMP_NUM_THREADS if set, else
+                              min(4, cores // workers); one thread per core per worker oversubscribes the CPU)
   --stop                      Stop running service and clean up resources
   --api-key KEY               API key for auth (repeatable)
 
@@ -218,7 +299,7 @@ State Cache:
 ```
 rwkvserve/
 ├── models/            # RWKV model implementation (RWKV-7)
-│   └── rwkv7/         #   Model definition, config, CUDA operators
+│   └── rwkv7/         #   Model definition, config, CUDA operators, pipeline.py (layer split)
 ├── inference/         # Inference engine
 │   ├── scheduler_core.py    # Continuous Batching scheduler
 │   ├── state_cache.py       # Trie-based State Cache

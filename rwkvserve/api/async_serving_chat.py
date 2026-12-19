@@ -3,13 +3,18 @@ Async Chat Completion Service
 
 Uses RWKVEngine for Continuous Batching, supporting:
 - n>1: Generate multiple candidate replies simultaneously
-- Streaming: Token-by-token delivery
+- Streaming: byte-safe text deltas (multi-byte characters never split)
 - n>1 + streaming: Parallel sequences streamed by index
+- Stop strings removed from the output, finish_reason "stop" / "length"
 - State Cache: Accelerate similar requests
 - response_format: JSON Schema structured output constraints
+
+Subclasses (vision readers) override ``_prepare_prompt`` only; sampling, streaming
+and response assembly are shared.
 """
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import AsyncGenerator, List, Optional, Union, Dict, Any, TYPE_CHECKING
 
 from rwkvserve.api.protocol import (
@@ -35,13 +40,26 @@ if TYPE_CHECKING:
     from rwkvserve.reasoning.base import ReasoningParser
 
 
+@dataclass
+class PreparedPrompt:
+    """What a chat request turns into before it reaches the engine."""
+    prompt: Union[str, List[int]]           # text or token ids still to prefill in the engine
+    prompt_tokens: int                      # usage: model input positions of the whole prompt
+    engine_kwargs: Dict[str, Any] = field(default_factory=dict)  # cached_state / cache_key
+    extra_stop: List[str] = field(default_factory=list)
+    stop_token_ids: List[int] = field(default_factory=list)
+    # Text the model output implicitly starts with, for the reasoning parser (e.g. "<think>"
+    # when the prompt already opened the think block).
+    reasoning_prefix: str = ""
+
+
 class AsyncChatCompletionService(ServingEngine):
     """
     Async chat completion service with Continuous Batching,
     n>1 support, streaming, State Cache, structured output,
     and reasoning content extraction (vLLM-compatible).
     """
-    
+
     def __init__(
         self,
         engine: RWKVEngine,
@@ -54,11 +72,10 @@ class AsyncChatCompletionService(ServingEngine):
         self.engine = engine
         self.state_cache = state_cache
         self.reasoning_parser = reasoning_parser
-        
+
     async def start(self):
         """Start the background inference loop."""
-        if not self.engine._running_loop:
-            asyncio.create_task(self.engine.start_background_loop())
+        self.engine.start()
 
     def _messages_to_prompt(self, messages: List[ChatMessage]) -> str:
         """Convert a list of chat messages to a prompt string."""
@@ -66,7 +83,7 @@ class AsyncChatCompletionService(ServingEngine):
             {"role": msg.role, "content": msg.content}
             for msg in messages
         ]
-        
+
         try:
             return self.tokenizer.apply_chat_template(
                 messages_dict,
@@ -86,6 +103,11 @@ class AsyncChatCompletionService(ServingEngine):
             prompt_parts.append("Assistant:")
             return "".join(prompt_parts)
 
+    async def _prepare_prompt(self, request: ChatCompletionRequest) -> PreparedPrompt:
+        """Chat template -> token ids (raises ValueError for a request that cannot be served)."""
+        ids = self.tokenizer.encode(self._messages_to_prompt(request.messages))
+        return PreparedPrompt(prompt=ids, prompt_tokens=len(ids))
+
     async def create_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -102,11 +124,10 @@ class AsyncChatCompletionService(ServingEngine):
         )
         if error:
             return error
-        
+
         request_id = self.generate_request_id()
-        prompt = self._messages_to_prompt(request.messages)
         n = request.n if request.n and request.n > 0 else 1
-        
+
         enforcer = None
         if request.response_format is not None:
             response_format_dict = request.response_format.model_dump()
@@ -123,186 +144,161 @@ class AsyncChatCompletionService(ServingEngine):
                         message=f"Failed to create JSON Schema enforcer: {str(e)}",
                         error_type="BadRequestError",
                     )
-        
+
         if enforcer is not None and n > 1:
             return self.create_error_response(
                 message="response_format with n>1 is not supported. Please use n=1 with response_format.",
                 error_type="BadRequestError",
             )
-        
+
+        try:
+            prepared = await self._prepare_prompt(request)
+        except ValueError as e:
+            return self.create_error_response(message=str(e), error_type="invalid_request_error")
+
+        stop = request.stop if isinstance(request.stop, list) else ([request.stop] if request.stop else [])
         sampling_params = {
             "max_tokens": request.max_tokens or 1024,
             "temperature": request.temperature if request.temperature is not None else 1.0,
             "top_p": request.top_p if request.top_p is not None else 1.0,
             "top_k": request.top_k if request.top_k is not None else 0,
             "logit_bias": request.logit_bias,
-            "stop": request.stop,
+            "stop": list(stop) + [s for s in prepared.extra_stop if s not in stop],
+            "stop_token_ids": prepared.stop_token_ids,
             "enforcer": enforcer,
         }
-        
-        queues: List[asyncio.Queue] = []
-        for i in range(n):
-            seq_id = f"{request_id}-{i}" if n > 1 else request_id
-            queue = await self.engine.add_request(seq_id, prompt, sampling_params)
-            queues.append(queue)
-        
+
+        # All n sequences push to one queue; deltas carry their seq_id.
+        queue: asyncio.Queue = asyncio.Queue()
+        seq_ids = [f"{request_id}-{i}" if n > 1 else request_id for i in range(n)]
+        try:
+            for seq_id in seq_ids:
+                await self.engine.add_request(seq_id, prepared.prompt, sampling_params,
+                                              output_queue=queue, **prepared.engine_kwargs)
+        except ValueError as e:
+            for seq_id in seq_ids:
+                self.engine.abort_request(seq_id)
+            return self.create_error_response(message=str(e), error_type="invalid_request_error")
+
         if request.stream:
-            return self._stream_response_n(request_id, queues, request.model, n)
-        else:
-            return await self._collect_response_n(request_id, queues, request.model, n, prompt)
+            return self._stream_response_n(request_id, seq_ids, queue, request.model, prepared)
+        return await self._collect_response_n(request_id, seq_ids, queue, request.model, prepared)
+
+    def _split_reasoning_delta(self, prefix: str, prev_text: str, delta_text: str,
+                               prev_ids: List[int], delta_ids: List[int]):
+        """(reasoning_delta, content_delta) of one streamed text delta."""
+        if self.reasoning_parser is None:
+            return None, delta_text or None
+        return self.reasoning_parser.extract_reasoning_content_streaming(
+            previous_text=prefix + prev_text,
+            current_text=prefix + prev_text + delta_text,
+            delta_text=delta_text,
+            previous_token_ids=prev_ids,
+            current_token_ids=prev_ids + delta_ids,
+            delta_token_ids=delta_ids,
+        )
 
     async def _stream_response_n(
-        self, 
-        request_id: str, 
-        queues: List[asyncio.Queue], 
+        self,
+        request_id: str,
+        seq_ids: List[str],
+        queue: asyncio.Queue,
         model_name: str,
-        n: int
+        prepared: PreparedPrompt,
     ) -> AsyncGenerator[str, None]:
         """
         Stream response generator supporting n>1 and reasoning_content.
 
-        Each chunk's choices array contains deltas for all active sequences.
-        When reasoning is enabled, the delta will have reasoning_content
-        during the thinking phase and content after </think>.
+        Each chunk carries the delta of one sequence. When reasoning is enabled,
+        the delta has reasoning_content during the thinking phase and content after
+        </think>.
         """
-        initial_choices = [
-            ChatCompletionStreamResponseChoice(
-                index=i,
-                delta=DeltaMessage(role="assistant", content=""),
-                finish_reason=None
+        n = len(seq_ids)
+        index = {seq_id: i for i, seq_id in enumerate(seq_ids)}
+        finished = set()
+        texts = [""] * n
+        ids: List[List[int]] = [[] for _ in range(n)]
+        try:
+            chunk = ChatCompletionStreamResponse(
+                id=request_id,
+                model=model_name,
+                choices=[ChatCompletionStreamResponseChoice(
+                    index=i, delta=DeltaMessage(role="assistant", content=""), finish_reason=None)
+                    for i in range(n)],
             )
-            for i in range(n)
-        ]
-        chunk = ChatCompletionStreamResponse(
-            id=request_id,
-            model=model_name,
-            choices=initial_choices
-        )
-        yield f"data: {chunk.model_dump_json()}\n\n"
+            yield f"data: {chunk.model_dump_json()}\n\n"
 
-        finished = [False] * n
-        # Per-sequence state for streaming reasoning parser
-        accumulated_text = [""] * n
-        accumulated_ids: List[List[int]] = [[] for _ in range(n)]
-        
-        while not all(finished):
-            tasks = []
-            active_indices = []
-            
-            for i, queue in enumerate(queues):
-                if not finished[i]:
-                    tasks.append(asyncio.create_task(queue.get()))
-                    active_indices.append(i)
-            
-            if not tasks:
-                break
-            
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            
-            choices = []
-            for task in done:
-                task_idx = tasks.index(task)
-                seq_idx = active_indices[task_idx]
-                
-                token_id = task.result()
-                
-                if token_id is None:
-                    finished[seq_idx] = True
-                    choices.append(
-                        ChatCompletionStreamResponseChoice(
-                            index=seq_idx,
-                            delta=DeltaMessage(content=""),
-                            finish_reason="stop"
-                        )
-                    )
-                else:
-                    token = self.tokenizer.decode([token_id])
-
-                    if self.reasoning_parser is not None:
-                        prev_text = accumulated_text[seq_idx]
-                        prev_ids = accumulated_ids[seq_idx]
-                        accumulated_text[seq_idx] += token
-                        accumulated_ids[seq_idx].append(token_id)
-
-                        reasoning_delta, content_delta = (
-                            self.reasoning_parser.extract_reasoning_content_streaming(
-                                previous_text=prev_text,
-                                current_text=accumulated_text[seq_idx],
-                                delta_text=token,
-                                previous_token_ids=prev_ids,
-                                current_token_ids=accumulated_ids[seq_idx],
-                                delta_token_ids=[token_id],
-                            )
-                        )
-
-                        choices.append(
-                            ChatCompletionStreamResponseChoice(
-                                index=seq_idx,
-                                delta=DeltaMessage(
-                                    content=content_delta,
-                                    reasoning_content=reasoning_delta,
-                                ),
-                                finish_reason=None
-                            )
-                        )
-                    else:
-                        choices.append(
-                            ChatCompletionStreamResponseChoice(
-                                index=seq_idx,
-                                delta=DeltaMessage(content=token),
-                                finish_reason=None
-                            )
-                        )
-            
-            if choices:
+            while len(finished) < n:
+                delta = await queue.get()
+                i = index[delta.seq_id]
+                if delta.finish_reason is not None:
+                    finished.add(delta.seq_id)
+                if delta.finish_reason == "error":
+                    error = ErrorResponse(message=f"Generation failed: {delta.error}", type="InternalServerError")
+                    yield f"data: {{\"error\": {error.model_dump_json()}}}\n\n"
+                    break
+                reasoning, content = self._split_reasoning_delta(
+                    prepared.reasoning_prefix, texts[i], delta.text, ids[i], delta.token_ids)
+                texts[i] += delta.text
+                ids[i] += delta.token_ids
+                if reasoning is None and content is None:
+                    if delta.finish_reason is None:
+                        continue  # nothing visible yet (held-back bytes or a partial stop string)
+                    content = ""
                 chunk = ChatCompletionStreamResponse(
                     id=request_id,
                     model=model_name,
-                    choices=choices
+                    choices=[ChatCompletionStreamResponseChoice(
+                        index=i,
+                        delta=DeltaMessage(content=content, reasoning_content=reasoning),
+                        finish_reason=delta.finish_reason,
+                    )],
                 )
                 yield f"data: {chunk.model_dump_json()}\n\n"
-            
-            for task in pending:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        
-        yield "data: [DONE]\n\n"
+
+            yield "data: [DONE]\n\n"
+        finally:
+            # Client gone (or an error): stop generating for it.
+            for seq_id in seq_ids:
+                if seq_id not in finished:
+                    self.engine.abort_request(seq_id)
 
     async def _collect_response_n(
-        self, 
-        request_id: str, 
-        queues: List[asyncio.Queue], 
+        self,
+        request_id: str,
+        seq_ids: List[str],
+        queue: asyncio.Queue,
         model_name: str,
-        n: int,
-        prompt: str
+        prepared: PreparedPrompt,
     ) -> ChatCompletionResponse:
-        """Collect complete responses from all n sequences in parallel."""
-        async def collect_one(queue: asyncio.Queue) -> List[int]:
-            tokens = []
-            while True:
-                token_id = await queue.get()
-                if token_id is None:
-                    break
-                tokens.append(token_id)
-            return tokens
-        
-        all_tokens = await asyncio.gather(*[collect_one(q) for q in queues])
-        
-        choices = []
-        total_completion_tokens = 0
-        
-        for i, tokens in enumerate(all_tokens):
-            text = self.tokenizer.decode(tokens)
-            total_completion_tokens += len(tokens)
+        """Collect complete responses from all n sequences."""
+        n = len(seq_ids)
+        index = {seq_id: i for i, seq_id in enumerate(seq_ids)}
+        texts = [""] * n
+        counts = [0] * n
+        reasons: List[Optional[str]] = [None] * n
+        try:
+            while any(r is None for r in reasons):
+                delta = await queue.get()
+                i = index[delta.seq_id]
+                if delta.finish_reason == "error":
+                    reasons[i] = "error"
+                    raise RuntimeError(f"Generation failed: {delta.error}")
+                texts[i] += delta.text
+                counts[i] += len(delta.token_ids)
+                reasons[i] = delta.finish_reason
+        finally:
+            for seq_id, reason in zip(seq_ids, reasons):
+                if reason is None:
+                    self.engine.abort_request(seq_id)
 
+        choices = []
+        for i, text in enumerate(texts):
             reasoning_content = None
             content = text
             if self.reasoning_parser is not None:
-                reasoning_content, content = self.reasoning_parser.extract_reasoning_content(text)
-
+                reasoning_content, content = self.reasoning_parser.extract_reasoning_content(
+                    prepared.reasoning_prefix + text)
             choices.append(
                 ChatCompletionResponseChoice(
                     index=i,
@@ -311,19 +307,18 @@ class AsyncChatCompletionService(ServingEngine):
                         content=content,
                         reasoning_content=reasoning_content,
                     ),
-                    finish_reason="stop"
+                    finish_reason=reasons[i],
                 )
             )
-        
-        prompt_tokens = len(self.tokenizer.encode(prompt))
-        
+
+        completion_tokens = sum(counts)
         return ChatCompletionResponse(
             id=request_id,
             model=model_name,
             choices=choices,
             usage=UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=total_completion_tokens,
-                total_tokens=prompt_tokens + total_completion_tokens
+                prompt_tokens=prepared.prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prepared.prompt_tokens + completion_tokens
             )
         )

@@ -98,3 +98,53 @@ def test_hit_before_all_tokens_keeps_partial(tok):
     hit_index = next(i for i, (h, _) in enumerate(res) if h)
     assert hit_index < len(ids)          # early detection (saves compute)
     assert chk.keep_text.startswith(tok.decode(ids[: chk.keep_tokens]))
+
+
+class _OldChecker:
+    """The previous implementation (whole-text concatenation and search from the last scan), as a reference."""
+
+    def __init__(self, idx2token, stops):
+        import codecs
+        self.idx2token, self.stops = idx2token, [s for s in stops if s]
+        self.longest = max((len(s) for s in self.stops), default=0)
+        self.dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.text, self.ends, self.scanned, self.hit, self.keep, self.keep_text = "", [], 0, False, None, None
+
+    def feed(self, t):
+        from bisect import bisect_right
+        piece = self.idx2token.get(t)
+        if piece:
+            self.text += self.dec.decode(piece)
+        self.ends.append(len(self.text))
+        if not self.stops or self.hit:
+            return self.hit, self.keep
+        start, self.scanned = max(0, self.scanned - self.longest + 1), len(self.text)
+        found = None
+        for s in self.stops:
+            i = self.text.find(s, start)
+            if i != -1 and (found is None or i + len(s) < found[0] + len(found[1])):
+                found = (i, s)
+        if found is None:
+            return False, None
+        self.hit, self.keep, self.keep_text = True, bisect_right(self.ends, found[0]), self.text[:found[0]]
+        return True, self.keep
+
+
+def test_pieces_implementation_matches_the_previous_one(tok):
+    import random
+    rng = random.Random(0)
+    texts = ["回答是：北京和上海都是大城市。", "ok 🙂🙂 done\n\nnext", "Hello wörld STOP tail STOP", "a\n\nb\n\nc"]
+    stop_sets = [[], ["\n\n"], ["STOP", "ld S"], ["北京和上海", "城"], ["🙂d", " d"], ["x" * 12]]
+    for _ in range(200):
+        ids = tok.encode(rng.choice(texts) + rng.choice(texts))
+        ids = [t if rng.random() > 0.1 else rng.randrange(1, 300) for t in ids]   # stray byte tokens
+        stops = rng.choice(stop_sets)
+        new, old = IncrementalStopChecker(tok.idx2token, stops), _OldChecker(tok.idx2token, stops)
+        sent = 0
+        for t in ids:
+            assert new.feed(t) == old.feed(t)
+            assert new.text == old.text and new.token_end_chars == old.ends
+            safe = new.safe_text_len
+            assert new.text_between(sent, safe) == old.text[sent:safe]
+            sent = safe
+        assert (new.hit, new.keep_tokens, new.keep_text) == (old.hit, old.keep, old.keep_text)

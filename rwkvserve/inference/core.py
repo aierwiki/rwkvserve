@@ -69,18 +69,9 @@ class TokenSampler:
             logits = logits.clone()
             logits[max_valid_token_id + 1:] = float('-inf')
         
-        # Greedy sampling: return argmax when temperature=0
-        if temperature == 0 or temperature < 1e-6:
-            token = logits.argmax().item()
-            log_prob = F.log_softmax(logits, dim=-1)[token].item()
-            return token, log_prob
-        
-        # Apply temperature
-        if temperature != 1.0:
-            logits = logits / temperature
-        
-        # Apply logit_bias (OpenAI compatible). logits may still be the caller's
-        # tensor when no vocab ban cloned it — clone defensively before mutating.
+        # Apply logit_bias (OpenAI compatible; before greedy, which must honor it too).
+        # logits may still be the caller's tensor when no vocab ban cloned it — clone
+        # defensively before mutating.
         if logit_bias is not None and len(logit_bias) > 0:
             logits = logits.clone()
             for token_id_str, bias in logit_bias.items():
@@ -89,6 +80,16 @@ class TokenSampler:
                     # Clamp bias between -100 and 100 per OpenAI API spec
                     clamped_bias = min(100.0, max(-100.0, bias))
                     logits[token_id] += clamped_bias
+
+        # Greedy sampling: return argmax when temperature=0
+        if temperature == 0 or temperature < 1e-6:
+            token = logits.argmax().item()
+            log_prob = F.log_softmax(logits, dim=-1)[token].item()
+            return token, log_prob
+        
+        # Apply temperature (bias is added to the raw logits, as with OpenAI)
+        if temperature != 1.0:
+            logits = logits / temperature
         
         # Apply logits_processor (e.g. JSON Schema constraints)
         if logits_processor is not None:
@@ -135,6 +136,103 @@ class TokenSampler:
         return token, logp
     
     @staticmethod
+    def sample_rows(
+        logits: torch.Tensor,
+        temperatures: List[float],
+        top_ps: List[float],
+        top_ks: List[int],
+        logit_biases: Optional[List[Optional[dict]]] = None,
+    ) -> torch.Tensor:
+        """
+        Sample one token per row, each row with its own parameters, in a few batched ops.
+
+        Row i is drawn from the same distribution as ``sample(logits[i], temperatures[i],
+        top_ps[i], top_k=top_ks[i], logit_bias=logit_biases[i])`` (greedy rows give the same
+        argmax): out-of-vocabulary ban, clamped logit_bias, greedy below temperature 1e-6, else
+        softmax(logits / temperature) with the uniform fallback for NaN/Inf rows, then top-k
+        (which takes precedence) or top-p (the smallest prefix of the sorted probabilities whose
+        cumulative sum exceeds top_p).
+
+        Args:
+            logits: [B, vocab_size] fp32 (not modified)
+
+        Returns:
+            tokens: [B] long tensor on the logits' device (fetch all at once with ``.tolist()``)
+        """
+        if logits.dim() != 2:
+            raise ValueError(f"Row sampling requires 2D logits, got shape {logits.shape}")
+        B, V = logits.shape
+        device = logits.device
+
+        max_valid_token_id = getattr(TokenSampler, '_max_valid_token_id', None)
+        if not any(logit_biases or ()) and all(t == 0 or t < 1e-6 for t in temperatures):
+            # All greedy, no bias (the common serving case): argmax over the allowed ids, no [B, V] copy.
+            # Same result as banning the rest with -inf (they come last; ties go to the first index).
+            if max_valid_token_id is not None and max_valid_token_id + 1 < V:
+                return logits[:, :max_valid_token_id + 1].argmax(dim=-1)
+            return logits.argmax(dim=-1)
+
+        work = logits
+        if max_valid_token_id is not None and max_valid_token_id + 1 < V:
+            work = work.clone()
+            work[:, max_valid_token_id + 1:] = float('-inf')
+
+        if logit_biases is not None and any(logit_biases):
+            rows, cols, vals = [], [], []
+            for i, bias in enumerate(logit_biases):
+                for token_id_str, value in (bias or {}).items():
+                    token_id = int(token_id_str)
+                    if 0 <= token_id < V:
+                        rows.append(i)
+                        cols.append(token_id)
+                        vals.append(min(100.0, max(-100.0, value)))   # OpenAI clamp
+            if rows:
+                if work is logits:
+                    work = work.clone()
+                work.index_put_((torch.tensor(rows, device=device), torch.tensor(cols, device=device)),
+                                torch.tensor(vals, dtype=work.dtype, device=device), accumulate=True)
+
+        greedy = [t == 0 or t < 1e-6 for t in temperatures]
+        if all(greedy):
+            return work.argmax(dim=-1)
+        rand = [i for i in range(B) if not greedy[i]]
+        x = work if len(rand) == B else work[torch.tensor(rand, device=device)]
+
+        temps = [float(temperatures[i]) for i in rand]
+        if any(t != 1.0 for t in temps):
+            x = x / torch.tensor(temps, dtype=x.dtype, device=device).unsqueeze(1)
+
+        # Numerically stable softmax (subtract max), as in sample()
+        exp_x = torch.exp(x - x.max(dim=-1, keepdim=True).values)
+        probs = exp_x / exp_x.sum(dim=-1, keepdim=True)
+        bad = ~torch.isfinite(probs).all(dim=-1, keepdim=True)
+        probs = torch.where(bad, torch.full_like(probs, 1.0 / V), probs)
+
+        ks = [int(top_ks[i]) for i in rand]
+        ps = [float(top_ps[i]) for i in rand]
+        use_k = [k > 0 for k in ks]
+        use_p = [k <= 0 and p < 1.0 for k, p in zip(ks, ps)]
+        if any(use_k) or any(use_p):
+            sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
+            keep = [min(k, V) if k > 0 else V for k in ks]
+            keep_n = torch.tensor(keep, device=device)
+            if any(use_p):
+                top_p = torch.tensor(ps, dtype=probs.dtype, device=device).unsqueeze(1)
+                cutoff = ((sorted_probs.cumsum(dim=-1) <= top_p).sum(dim=-1) + 1).clamp(min=1)
+                keep_n = torch.where(torch.tensor(use_p, device=device), cutoff, keep_n)
+            kept = torch.arange(V, device=device).unsqueeze(0) < keep_n.unsqueeze(1)
+            picked = torch.multinomial(sorted_probs.masked_fill(~kept, 0.0), 1)
+            tokens = sorted_idx.gather(1, picked).squeeze(1)
+        else:
+            tokens = torch.multinomial(probs, 1).squeeze(1)
+
+        if len(rand) == B:
+            return tokens
+        out = work.argmax(dim=-1)   # greedy rows
+        out[torch.tensor(rand, device=device)] = tokens
+        return out
+
+    @staticmethod
     def sample_batch(
         logits_batch: torch.Tensor,
         temperature: float = 1.0,
@@ -163,11 +261,25 @@ class TokenSampler:
         
         B, embedding_size = logits_batch.shape
         
-        # Ban out-of-vocabulary tokens
+        # Ban out-of-vocabulary tokens (on a private copy, as in sample(): the caller's
+        # logits may be a view into a larger buffer)
         max_valid_token_id = getattr(TokenSampler, '_max_valid_token_id', None)
         if max_valid_token_id is not None and max_valid_token_id + 1 < embedding_size:
+            logits_batch = logits_batch.clone()
             logits_batch[:, max_valid_token_id + 1:] = float('-inf')
         
+        # Apply logit_bias (OpenAI compatible; before greedy, which must honor it too).
+        # logits_batch may still be the caller's tensor when no vocab ban cloned it —
+        # clone defensively before mutating.
+        if logit_bias is not None and len(logit_bias) > 0:
+            logits_batch = logits_batch.clone()
+            for token_id_str, bias in logit_bias.items():
+                token_id = int(token_id_str)
+                if 0 <= token_id < logits_batch.shape[1]:
+                    # Clamp bias between -100 and 100 per OpenAI API spec
+                    clamped_bias = min(100.0, max(-100.0, bias))
+                    logits_batch[:, token_id] += clamped_bias
+
         # Greedy sampling: return argmax when temperature=0
         if temperature == 0 or temperature < 1e-6:
             tokens = logits_batch.argmax(dim=-1)
@@ -178,17 +290,6 @@ class TokenSampler:
         # Apply temperature
         if temperature != 1.0:
             logits_batch = logits_batch / temperature
-        
-        # Apply logit_bias (OpenAI compatible). logits may still be the caller's
-        # tensor when no vocab ban cloned it — clone defensively before mutating.
-        if logit_bias is not None and len(logit_bias) > 0:
-            logits = logits.clone()
-            for token_id_str, bias in logit_bias.items():
-                token_id = int(token_id_str)
-                if 0 <= token_id < logits_batch.shape[1]:
-                    # Clamp bias between -100 and 100 per OpenAI API spec
-                    clamped_bias = min(100.0, max(-100.0, bias))
-                    logits_batch[:, token_id] += clamped_bias
         
         # Apply logits_processor (e.g. JSON Schema constraints)
         if logits_processor is not None:

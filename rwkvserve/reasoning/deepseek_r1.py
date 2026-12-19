@@ -59,6 +59,32 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
         # No thinking tags at all
         return None, text or None
 
+    @staticmethod
+    def _streaming_split(text: str) -> Tuple[str, str]:
+        """(reasoning, content) committed so far for a partial output.
+
+        Text that may still turn into a tag (a prefix of "<think>" at the start, a
+        prefix of "</think>" at the end of the reasoning) is held back, so both parts
+        only ever grow as the output grows and streaming deltas are plain suffixes.
+        Matches extract_reasoning_content for outputs that open with <think> or have
+        no tags at all."""
+        body = text.lstrip()
+        if not body:
+            return "", ""
+        if body.startswith(THINK_START):
+            start = len(text) - len(body) + len(THINK_START)
+            end = text.find(THINK_END, start)
+            if end >= 0:
+                return text[start:end], text[end + len(THINK_END):].lstrip()
+            reasoning = text[start:]
+            for n in range(min(len(THINK_END) - 1, len(reasoning)), 0, -1):
+                if reasoning.endswith(THINK_END[:n]):
+                    return reasoning[:-n], ""
+            return reasoning, ""
+        if THINK_START.startswith(body):
+            return "", ""
+        return "", body
+
     def extract_reasoning_content_streaming(
         self,
         previous_text: str,
@@ -68,33 +94,9 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
         current_token_ids: Sequence[int],
         delta_token_ids: Sequence[int],
     ) -> Tuple[Optional[str], Optional[str]]:
-        think_end_pos_prev = previous_text.find(THINK_END)
-        think_end_pos_curr = current_text.find(THINK_END)
-
-        # Case 1: </think> was already found before this delta — all new text is content
-        if think_end_pos_prev >= 0:
-            return None, delta_text
-
-        # Case 2: </think> appears for the first time in this delta
-        if think_end_pos_curr >= 0:
-            end_tag_start = think_end_pos_curr
-            after_tag = current_text[end_tag_start + len(THINK_END):]
-            # The content delta is whatever comes after </think> in current_text
-            # minus what was already emitted
-            content_in_delta = after_tag  # this is the new content portion
-            return None, content_in_delta.strip() if content_in_delta.strip() else None
-
-        # Case 3: still inside <think> block
-        # Skip the <think> tag itself if it's in the delta
-        if THINK_START in delta_text:
-            reasoning_part = delta_text.replace(THINK_START, "", 1)
-            return reasoning_part if reasoning_part else None, None
-
-        # Partial </think> tag might be forming — need to buffer carefully
-        # Check if current_text ends with a partial match of "</think>"
-        for partial_len in range(1, len(THINK_END)):
-            if current_text.endswith(THINK_END[:partial_len]):
-                safe_delta = delta_text[: len(delta_text) - partial_len]
-                return safe_delta if safe_delta else None, None
-
-        return delta_text if delta_text else None, None
+        # Diff the committed split of the whole text before and after this delta: reasoning
+        # that precedes </think> in the same delta, and characters held back as a possible
+        # partial tag, both come out in the right part.
+        r0, c0 = self._streaming_split(previous_text)
+        r1, c1 = self._streaming_split(current_text)
+        return r1[len(r0):] or None, c1[len(c0):] or None

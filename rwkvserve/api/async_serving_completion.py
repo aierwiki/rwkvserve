@@ -40,8 +40,7 @@ class AsyncCompletionService(ServingEngine):
         
     async def start(self):
         """Start the background inference loop."""
-        if not self.engine._running_loop:
-            asyncio.create_task(self.engine.start_background_loop())
+        self.engine.start()
 
     async def create_completion(
         self,
@@ -110,6 +109,14 @@ class AsyncCompletionService(ServingEngine):
             model_name=request.model,
         )
 
+    async def _add_requests(self, request_id, prompt, sampling_params, n):
+        queue: asyncio.Queue = asyncio.Queue()
+        seq_ids = [f"{request_id}-{i}" for i in range(n)]
+        ids = self.tokenizer.encode(prompt)
+        for seq_id in seq_ids:
+            await self.engine.add_request(seq_id, ids, sampling_params, output_queue=queue)
+        return queue, seq_ids, len(ids)
+
     async def _create_stream_response(
         self,
         request_id: str,
@@ -118,66 +125,33 @@ class AsyncCompletionService(ServingEngine):
         n: int,
         model_name: str,
     ) -> AsyncGenerator[str, None]:
-        """Generate a streaming response."""
-        queues = []
-        for i in range(n):
-            sub_request_id = f"{request_id}-{i}"
-            queue = await self.engine.add_request(
-                request_id=sub_request_id,
-                prompt=prompt,
-                sampling_params=sampling_params,
-            )
-            queues.append(queue)
-            
-        finished = [False] * n
-        
-        while not all(finished):
-            for i, queue in enumerate(queues):
-                if finished[i]:
+        """Generate a streaming response (server-sent events, byte-safe text deltas)."""
+        queue, seq_ids, _ = await self._add_requests(request_id, prompt, sampling_params, n)
+        index = {seq_id: i for i, seq_id in enumerate(seq_ids)}
+        finished = set()
+        try:
+            while len(finished) < n:
+                delta = await queue.get()
+                if delta.finish_reason is not None:
+                    finished.add(delta.seq_id)
+                if delta.finish_reason == "error":
+                    error = ErrorResponse(message=f"Generation failed: {delta.error}", type="InternalServerError")
+                    yield f"data: {{\"error\": {error.model_dump_json()}}}\n\n"
+                    break
+                if not delta.text and delta.finish_reason is None:
                     continue
-                    
-                if not queue.empty():
-                    item = await queue.get()
-                    
-                    if isinstance(item, Exception):
-                        print(f"Error in request {request_id}-{i}: {item}")
-                        finished[i] = True
-                        continue
-                        
-                    if item is None:
-                        finished[i] = True
-                        continue
-                        
-                    token_text = self.tokenizer.decode([item]) if isinstance(item, int) else item
-                    
-                    choice = CompletionStreamResponseChoice(
-                        index=i,
-                        text=token_text,
-                        finish_reason=None,
-                    )
-                    
-                    response = CompletionStreamResponse(
-                        id=request_id,
-                        model=model_name,
-                        choices=[choice],
-                    )
-                    
-                    yield response.model_dump_json()
-            
-            await asyncio.sleep(0.001)
-            
-        for i in range(n):
-            choice = CompletionStreamResponseChoice(
-                index=i,
-                text="",
-                finish_reason="stop",
-            )
-            response = CompletionStreamResponse(
-                id=request_id,
-                model=model_name,
-                choices=[choice],
-            )
-            yield response.model_dump_json()
+                response = CompletionStreamResponse(
+                    id=request_id,
+                    model=model_name,
+                    choices=[CompletionStreamResponseChoice(
+                        index=index[delta.seq_id], text=delta.text, finish_reason=delta.finish_reason)],
+                )
+                yield f"data: {response.model_dump_json()}\n\n"
+            yield "data: [DONE]\n\n"
+        finally:
+            for seq_id in seq_ids:
+                if seq_id not in finished:
+                    self.engine.abort_request(seq_id)
 
     async def _create_full_response(
         self,
@@ -188,55 +162,32 @@ class AsyncCompletionService(ServingEngine):
         model_name: str,
     ) -> CompletionResponse:
         """Generate a complete (non-streaming) response."""
-        queues = []
-        for i in range(n):
-            sub_request_id = f"{request_id}-{i}"
-            queue = await self.engine.add_request(
-                request_id=sub_request_id,
-                prompt=prompt,
-                sampling_params=sampling_params,
-            )
-            queues.append(queue)
-            
-        choices = []
-        total_prompt_tokens = len(self.tokenizer.encode(prompt))
-        total_completion_tokens = 0
-        
-        for i, queue in enumerate(queues):
-            generated_text = ""
-            token_ids = []
-            finish_reason = "length"
-            
-            while True:
-                item = await queue.get()
-                
-                if isinstance(item, Exception):
-                    print(f"Error in request {request_id}-{i}: {item}")
-                    break
-                    
-                if item is None:
-                    finish_reason = "stop"
-                    break
+        queue, seq_ids, prompt_tokens = await self._add_requests(request_id, prompt, sampling_params, n)
+        index = {seq_id: i for i, seq_id in enumerate(seq_ids)}
+        texts, counts, reasons = [""] * n, [0] * n, [None] * n
+        try:
+            while any(r is None for r in reasons):
+                delta = await queue.get()
+                i = index[delta.seq_id]
+                if delta.finish_reason == "error":
+                    reasons[i] = "error"
+                    raise RuntimeError(f"Generation failed: {delta.error}")
+                texts[i] += delta.text
+                counts[i] += len(delta.token_ids)
+                reasons[i] = delta.finish_reason
+        finally:
+            for seq_id, reason in zip(seq_ids, reasons):
+                if reason is None:
+                    self.engine.abort_request(seq_id)
 
-                token_ids.append(item) if isinstance(item, int) else None
-                generated_text += self.tokenizer.decode([item]) if isinstance(item, int) else item
-
-            completion_tokens = len(token_ids)
-            total_completion_tokens += completion_tokens
-            
-            choice = CompletionResponseChoice(
-                index=i,
-                text=generated_text,
-                finish_reason=finish_reason,
-            )
-            choices.append(choice)
-            
+        choices = [CompletionResponseChoice(index=i, text=text, finish_reason=reasons[i])
+                   for i, text in enumerate(texts)]
         usage = UsageInfo(
-            prompt_tokens=total_prompt_tokens,
-            completion_tokens=total_completion_tokens,
-            total_tokens=total_prompt_tokens + total_completion_tokens,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=sum(counts),
+            total_tokens=prompt_tokens + sum(counts),
         )
-        
+
         return CompletionResponse(
             id=request_id,
             model=model_name,
