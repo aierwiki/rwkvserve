@@ -4,7 +4,8 @@ Flow of a request:
 1. render the messages in the reader's training format (``ReaderRunner.render``);
 2. text only: the token ids go to the engine exactly like a base-model request;
 3. with images: look up the longest cached prefix of the rendered conversation (State Cache keys are token ids
-   plus ("prefix", P) / ("image", sha256, question) entries), decode the images of whatever image segments are not
+   plus ("prefix", P) / ("image", sha256, question) entries, and ("open", n) / ("close", n) ones for a reader with
+   learned image boundary vectors), decode the images of whatever image segments are not
    cached (executor thread), prefill them (tower + reader + one RWKV pass) batched with the other requests waiting
    for an image prefill (``ReaderRunner.prefill_async``: a worker thread, on its own CUDA stream on GPUs, overlapping
    the engine's decoding), then hand the state and the remaining text (at least the forced ">") to the engine, which

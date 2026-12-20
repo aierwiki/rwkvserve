@@ -24,6 +24,11 @@ image in order, the reader per image sees the message's joined text), images in 
 right before that turn's "User:"), system messages ("System: {content}\\n\\n" first), and thinking mode (assistant
 marker "\\n\\nAssistant: <think" then the forced ">"; the model has not learned to close its thinking).
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
+Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
+"\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image
+segment, as in training. The rendering then has one ("open", n) / ("close", n) entry in place of each delimiter's n
+token ids (the same positions), and the image segment the runner prefills ends after its closing vectors: the engine
+embeds token ids only. A reader without them is rendered and served exactly as before.
 
 Serving several requests (``prefill_batch`` / ``PrefillBatcher``): the image prefills of all requests waiting at a
 moment run as one batch in a worker thread, on its own CUDA stream on GPUs, so they overlap the engine's decode steps
@@ -110,13 +115,15 @@ class Rendered:
     """A conversation as one model input sequence.
 
     keys: one entry per input unit, also the State Cache key: a token id, ("prefix", P) for the learned prefix
-    vectors, or ("image", sha256, question seen by the reader) for an image segment (first + second look:
-    ``ReaderRunner.image_positions``).
+    vectors, ("image", sha256, question seen by the reader) for an image's embeddings (first + second look:
+    ``ReaderRunner.image_positions``), and for a reader with learned image boundary vectors ("open", n) / ("close", n)
+    for the n vectors that stand in for an image delimiter's n tokens.
     """
     keys: List[Any]
     images: List[ImageRef] = field(default_factory=list)
     image_at: Dict[int, int] = field(default_factory=dict)  # key index -> images index
-    last_image_end: int = 0   # keys[:last_image_end] need the runner; the rest is plain text
+    last_image_end: int = 0   # keys[:last_image_end] need the runner (the last image, and its closing boundary
+    #                           vectors when the reader has them); the rest is plain text
     positions: int = 0        # model input positions of the whole prompt (usage)
 
 
@@ -141,6 +148,14 @@ class PrefillJob:
 
 def _env_flag(name, default=True):
     return os.environ.get(name, "1" if default else "0") not in ("0", "false", "False", "")
+
+
+def _key_positions(key) -> int:
+    """Model input positions of a rendered key other than an image's embeddings (those: ``image_positions``): 1 for
+    a token id, n for ("prefix", n) / ("open", n) / ("close", n) learned vectors."""
+    if isinstance(key, int):
+        return 1
+    return 0 if key[0] == "image" else key[1]
 
 
 class ImagePositionsWarning(RuntimeWarning):
@@ -228,6 +243,10 @@ class ReaderRunner:
 
         vr, tok = self.vr, self.vr.tok
         P = 0 if vr.reader.prefix is None else vr.reader.prefix.shape[0]
+        # learned image boundary vectors: one key per delimiter, standing for as many positions as its tokens
+        learned = vr.reader.boundary is not None
+        opener = [("open", len(vr.ids_open))] if learned else vr.ids_open
+        closer = [("close", len(vr.ids_close))] if learned else vr.ids_close
         forced = tok.encode(vr.recipe.answer_prefix)
         turns = _merge(messages)
         if not turns or turns[-1][0] != "user":
@@ -269,17 +288,19 @@ class ReaderRunner:
                         if url not in seen_urls:
                             seen_urls[url] = self._inspect(url)
                         ref = seen_urls[url]
-                        keys += vr.ids_open
+                        keys += opener
                         out.image_at[len(keys)] = len(out.images)
                         out.images.append(ImageRef(url, ref.sha, seen, blind, ref.size))
                         keys.append(("image", ref.sha, seen))
                         out.last_image_end = len(keys)
-                        keys += vr.ids_close
+                        keys += closer
+                        if learned:   # the closing vectors are inputs the runner places, not token ids
+                            out.last_image_end = len(keys)
                     if text and (blind or vr.recipe.question_after):
                         keys += tok.encode("\n" + text)   # recipe.question_after off: the "plain" format
                 last = i == len(turns) - 1
                 keys += (tok.encode(ASSISTANT_THINK) if last and think else list(vr.ids_asst)) + forced
-        out.positions = sum(1 if isinstance(k, int) else (k[1] if k[0] == "prefix" else 0) for k in keys)
+        out.positions = sum(map(_key_positions, keys))
         out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
         return out
 
@@ -387,6 +408,8 @@ class ReaderRunner:
 
     def _tower(self, pixels: Dict[str, Any]) -> Dict[str, torch.Tensor]:
         """{sha: grid [h, w, d]} from {sha: decoded image or tower-prepared tensors} (one tower call)."""
+        if not pixels:   # a span without an image: the closing boundary vectors after a state that has the image
+            return {}
         shas = list(pixels)
         values = [pixels[sha] for sha in shas]
         if values and all(isinstance(v, dict) for v in values):
@@ -505,8 +528,9 @@ class ReaderRunner:
 
     def _assemble(self, keys, embeds, vecs):
         """Input embeddings [1, T, C] and ImageContext of a key span (VisionReaderRWKV.assemble for any number of
-        image segments): prefix vectors as inputs only, image embeddings at image positions, the image-position
-        LoRA on the first look only (recipe.lora_skip_second), state-channel vectors at all image positions."""
+        image segments): prefix vectors and learned image boundary vectors as inputs only, image embeddings at image
+        positions, the image-position LoRA on the first look only (recipe.lora_skip_second), state-channel vectors at
+        all image positions."""
         from rwkvserve.models.rwkv7.image_context import ImageContext
         x, mask, inject, spans = self._assemble_parts(keys, embeds, vecs)
         return x, ImageContext(mask=mask, lora=self.vr.reader.lora, inject=inject, mask_any=bool(spans))
@@ -534,6 +558,10 @@ class ReaderRunner:
             if k[0] == "prefix":
                 pieces.append(vr.reader.prefix.to(dev, dtype))
                 pos += vr.reader.prefix.shape[0]
+            elif k[0] in ("open", "close"):   # the same learned vectors at every image segment's delimiter
+                vectors = getattr(vr.reader.boundary, k[0])
+                pieces.append(vectors.to(dev, dtype))
+                pos += vectors.shape[0]
             else:
                 e = embeds[j]
                 k2 = getattr(e, "k2", 0) if r.lora_skip_second and vr.two_look_k else 0
@@ -583,12 +611,8 @@ class ReaderRunner:
     def job_size(self, job: PrefillJob) -> Tuple[int, int]:
         """(images, final-pass positions) of a job, from the rendering (no image work)."""
         keys = job.rendered.keys[job.start:job.stop]
-        images = positions = 0
-        for k in keys:
-            if isinstance(k, int):
-                positions += 1
-            elif k[0] == "prefix":
-                positions += k[1]
+        images = 0
+        positions = sum(map(_key_positions, keys))
         for ref in self._span_refs(job.rendered, job.start):
             images += 1
             positions += sum(self.image_positions(ref.size))
