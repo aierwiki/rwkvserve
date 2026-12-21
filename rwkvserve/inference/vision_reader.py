@@ -16,13 +16,20 @@ Conversation format (``render``), each piece tokenized on its own exactly as in 
                               (the reader sees q; the delivered "qiq" format; a recipe with question_after off
                               ends at the last "</image>": the "plain" format)
   user, image first:         [prefix] "User:" (image segment)... ["\\n{text}"]   (the reader does not see the text)
+  user, image first, re-read: [prefix] "User:" (image segment)... "\\n{text}" (image segment)... "\\n{text}"
+                              (``render(reread=True)``: the image-first sequence, then what the question-first
+                              layout puts after "User: {q}": every image once more, this time read with the text,
+                              and the text again unless the recipe's question_after is off)
   then                        "\\n\\nAssistant: <think></think" ">"   (">" is forced; generation starts after it)
   earlier assistant replies:  "{content}\\n\\n" right after that forced ">"
 Trained: one image in the first user message, with or without text, and text-only later turns.
 NOT trained yet (served with the same rules, quality unknown): several images in one message (one segment per
 image in order, the reader per image sees the message's joined text), images in a later turn (the prefix goes
-right before that turn's "User:"), system messages ("System: {content}\\n\\n" first), and thinking mode (assistant
-marker "\\n\\nAssistant: <think" then the forced ">"; the model has not learned to close its thinking).
+right before that turn's "User:"), system messages ("System: {content}\\n\\n" first), thinking mode (assistant
+marker "\\n\\nAssistant: <think" then the forced ">"; the model has not learned to close its thinking), and the
+re-read layout (an image that came before its question is read a second time once the question is known: the tower
+runs once per image, the reader twice, and the image is in the sequence twice; rwkvtune trains it with --reread-frac,
+the same sequence: tests/test_vision_reader_reread_training.py).
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
 Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
 "\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image
@@ -237,8 +244,11 @@ class ReaderRunner:
         return self.vr.tok
 
     # ------------------------------------------------------------------ rendering
-    def render(self, messages, think: bool = False) -> Rendered:
-        """OpenAI chat messages -> Rendered (raises ValueError for requests the format cannot express)."""
+    def render(self, messages, think: bool = False, reread: bool = False) -> Rendered:
+        """OpenAI chat messages -> Rendered (raises ValueError for requests the format cannot express).
+        reread: a user message whose images come before its text has every image twice: read without the text where
+        it stands, and once more, read with the text, after the text (the module docstring's re-read layout). Every
+        other message, and every message without it, is rendered as before."""
         from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
 
         vr, tok = self.vr, self.vr.tok
@@ -277,27 +287,30 @@ class ReaderRunner:
                     keys += tok.encode("User: " + text)
                 else:
                     first = next(kind for kind, t in parts if kind == "image" or t.strip())
-                    blind = first == "image"   # image first: the reader reads it without the question
-                    seen = "" if blind else text
+                    image_first = first == "image"   # the reader reads the images without the question
                     if P:
                         keys.append(("prefix", P))
-                    keys += tok.encode("User:" if blind else "User: " + text)
-                    for url in urls:
-                        if len(out.images) == self.max_images:
-                            raise ValueError(f"Use up to {self.max_images} images per conversation")
-                        if url not in seen_urls:
-                            seen_urls[url] = self._inspect(url)
-                        ref = seen_urls[url]
-                        keys += opener
-                        out.image_at[len(keys)] = len(out.images)
-                        out.images.append(ImageRef(url, ref.sha, seen, blind, ref.size))
-                        keys.append(("image", ref.sha, seen))
-                        out.last_image_end = len(keys)
-                        keys += closer
-                        if learned:   # the closing vectors are inputs the runner places, not token ids
+                    keys += tok.encode("User:" if image_first else "User: " + text)
+                    # One pass over the images per reading: as they came and, with reread, once more after the text
+                    # of an image-first message, this time read with it.
+                    for blind in [image_first] + ([False] if reread and image_first and text else []):
+                        seen = "" if blind else text
+                        for url in urls:
+                            if len(out.images) == self.max_images:
+                                raise ValueError(f"Use up to {self.max_images} images per conversation")
+                            if url not in seen_urls:
+                                seen_urls[url] = self._inspect(url)
+                            ref = seen_urls[url]
+                            keys += opener
+                            out.image_at[len(keys)] = len(out.images)
+                            out.images.append(ImageRef(url, ref.sha, seen, blind, ref.size))
+                            keys.append(("image", ref.sha, seen))
                             out.last_image_end = len(keys)
-                    if text and (blind or vr.recipe.question_after):
-                        keys += tok.encode("\n" + text)   # recipe.question_after off: the "plain" format
+                            keys += closer
+                            if learned:   # the closing vectors are inputs the runner places, not token ids
+                                out.last_image_end = len(keys)
+                        if text and (blind or vr.recipe.question_after):
+                            keys += tok.encode("\n" + text)   # recipe.question_after off: the "plain" format
                 last = i == len(turns) - 1
                 keys += (tok.encode(ASSISTANT_THINK) if last and think else list(vr.ids_asst)) + forced
         out.positions = sum(map(_key_positions, keys))
