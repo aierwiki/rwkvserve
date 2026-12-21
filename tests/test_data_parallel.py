@@ -715,6 +715,11 @@ READER_CASES = {
                               user(image_part(IMG_C), text_part("And this?"))],
 }
 THINK = {"chat_template_kwargs": {"enable_thinking": True}}
+# Request fields per case: "image first" read once (the layout before 12-21). With the same-message re-read (on by
+# default) the random reader's greedy answer to it equals that of "multi-turn, turn 1" (the same image read last, with
+# a question), and the not-vacuous checks need every answer distinct; "image in a later turn" (an image-first message
+# too) keeps the default, so the re-read layout is still compared across workers / stages.
+READER_FIELDS = {"image first": {"reread": False}}
 
 
 def reader_body(messages, **kw):
@@ -737,9 +742,11 @@ def test_reader_outputs_equal_the_in_process_service(reader_ref, reader_api, alo
     does and answers every kind of request with the in-process service's greedy output; the reasoning parser and the
     request's extra fields (chat_template_kwargs) reach the workers; the second turn of a conversation runs on the
     worker that read its image and starts from its cached state (the history is not prefilled again, as in one
-    process; the follow-up re-read, on by default, reads the image once more with the new question in both)."""
+    process; the follow-up re-read, on by default, reads the image once more with the new question in both; the
+    same-message re-read, on by default, in "image in a later turn")."""
     client, app, loaded = reader_api
-    bodies = [reader_body(m) for m in READER_CASES.values()] + [reader_body(READER_CASES["two images"], **THINK)]
+    bodies = [reader_body(m, **READER_FIELDS.get(k, {})) for k, m in READER_CASES.items()] + \
+        [reader_body(READER_CASES["two images"], **THINK)]
     want = [ref_answer(aloop, reader_ref, b) for b in bodies]
     got = []
     for b in bodies:
@@ -790,29 +797,29 @@ def test_reader_streaming_and_errors_through_the_api(reader_ref, reader_api, alo
 
 def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api, aloop):
     """A vision reader's re-read settings (ModelConfig.reader_reread / reader_reread_followup, 2026-12-21) are the
-    chat service's in every worker: the defaults (follow-up re-read "last", same-message re-read off), and others
-    given to the model config; a request's own fields still override them in the worker."""
+    chat service's in every worker: the defaults (follow-up re-read "last", same-message re-read on), and others
+    given to the model config (both off); a request's own fields still override them in the worker."""
     from rwkvserve.api.protocol import ChatMessage
     from rwkvserve.inference.vision_reader import ReaderRunner
 
     client, _, loaded = reader_api
     stats = client.portal.call(loaded.data_parallel_engine.worker_stats)
-    assert [s["reader_reread"] for s in stats] == [{"reread": False, "reread_followup": "last"}] * 2
+    assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "last"}] * 2
 
     config = reader_config(reader_dir, GPUS)
-    config.reader_reread, config.reader_reread_followup = True, "off"
+    config.reader_reread, config.reader_reread_followup = False, "off"
     dp = load(config, "dp_helpers:reader_worker")
     try:
         run(aloop, dp.chat_service.ensure_started())
         stats = run(aloop, dp.data_parallel_engine.worker_stats())
-        assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "off"}] * 2
+        assert [s["reader_reread"] for s in stats] == [{"reread": False, "reread_followup": "off"}] * 2
         runner = ReaderRunner(rand)   # the same reader: the prompt each request must have been rendered to
         conv = READER_CASES["image first"] + [{"role": "assistant", "content": "Shapes."},
                                               {"role": "user", "content": "What colour are they?"}]
         got, want = [], []
-        for fields, kw in (({}, {"reread": True}),
-                           ({"reread": False}, {}),
-                           ({"reread_followup": "last"}, {"reread": True, "reread_followup": "last"})):
+        for fields, kw in (({}, {}),
+                           ({"reread": True}, {"reread": True}),
+                           ({"reread_followup": "last"}, {"reread_followup": "last"})):
             response = run(aloop, dp.chat_service.create_chat_completion(
                 ChatCompletionRequest(**reader_body(conv, max_tokens=4, **fields))))
             assert not isinstance(response, ErrorResponse), response

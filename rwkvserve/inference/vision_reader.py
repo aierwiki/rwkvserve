@@ -39,8 +39,9 @@ the same sequence: tests/test_vision_reader_reread_training.py), and the follow-
 earlier turn is read once more for every later question that comes without images, with that question: a reader pass
 and the image's positions per follow-up turn; the tower runs once per distinct image of a prefill; rwkvtune does not
 train it: its multi-turn rows have text-only later turns).
-``render`` lays out neither re-read unless asked; the chat service (rwkvserve.api.reader_chat) asks for the follow-up
-re-read ('last') by default and leaves the same-message re-read off: both are server settings and request fields.
+``render`` lays out neither re-read unless asked; the chat service (rwkvserve.api.reader_chat) asks for both by
+default, the follow-up re-read ('last') and the same-message re-read (a reader trained with --reread-frac gains from
+it: the numbers are in that module's docstring): both are server settings and request fields.
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
 Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
 "\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image

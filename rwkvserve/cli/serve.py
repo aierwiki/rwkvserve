@@ -361,8 +361,10 @@ Use --pp N to split each model's layers across N GPUs in one process:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="A message whose images come before its text reads them blind, then the text, then the images again "
-             "with the text (default off: untrained it is mixed). A request's \"reread\" overrides it. Also the "
-             "YAML key reader_reread",
+             "with the text (default on; --no-reader-reread: read them once). Costs one more reader pass and the "
+             "image's positions (~1.9k for 1344x1344) per image of an image-first message; a reader trained with "
+             "rwkvtune --reread-frac gains from it (screenshot first, 12 benchmarks: 62.9 -> 65.2, UI 52.2 -> 63.7). "
+             "A request's \"reread\" overrides it. Also the YAML key reader_reread",
     )
 
     runtime_group = parser.add_argument_group("Runtime arguments")

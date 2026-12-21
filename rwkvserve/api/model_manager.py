@@ -71,10 +71,11 @@ class ModelConfig:
 
     # Vision reader checkpoints (rwkv7_vision_reader): the chat service's re-read layouts (rwkvserve.api.reader_chat),
     # which a request can override with its "reread" / "reread_followup" fields. reader_reread: an image-first
-    # message reads its images again after its text, with the text (untrained: off). reader_reread_followup: a later
-    # question without images of its own re-reads the conversation's images with that question: "last" (the latest
-    # user message with images), "all" (every distinct one) or "off". Other models ignore both.
-    reader_reread: bool = False
+    # message reads its images again after its text, with the text (default on: readers trained with rwkvtune
+    # --reread-frac gain from it). reader_reread_followup: a later question without images of its own re-reads the
+    # conversation's images with that question: "last" (the latest user message with images), "all" (every distinct
+    # one) or "off". Other models ignore both.
+    reader_reread: bool = True
     reader_reread_followup: str = "last"
 
     def __post_init__(self):
@@ -183,7 +184,7 @@ class ModelConfig:
             pp_devices=config_dict.get("pp_devices"),
             pp_layers=config_dict.get("pp_layers"),
             dp_worker_threads=config_dict.get("dp_worker_threads"),
-            reader_reread=config_dict.get("reader_reread", False),
+            reader_reread=config_dict.get("reader_reread", True),
             reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
         )
 
@@ -297,7 +298,7 @@ class ModelManager:
     def register_reader_runner(self, name: str, runner: Any, *, config: Optional[ModelConfig] = None) -> LoadedModel:
         """Register a loaded vision reader (``rwkv7_vision_reader``): its RWKV runs in a normal engine, image
         segments are prefilled by the runner. The chat service's re-read layouts come from the config
-        (reader_reread / reader_reread_followup; default: follow-up re-read "last", same-message re-read off)."""
+        (reader_reread / reader_reread_followup; default: follow-up re-read "last", same-message re-read on)."""
         from rwkvserve.api.reader_chat import ReaderChatService
 
         if name in self._models:
@@ -572,7 +573,7 @@ class ModelManager:
           - name: reader
             path: /path/to/reader_export
             reader_reread_followup: last   # vision readers: off / last / all (default last)
-            reader_reread: false           # vision readers (default false)
+            reader_reread: true            # vision readers (default true; false: read image-first once)
 
         default_model: model1  # optional
         ```

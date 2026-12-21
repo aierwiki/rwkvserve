@@ -230,8 +230,9 @@ Reasoning 参数:
                               最近一条带图用户消息的图；all：之前出现过的每张图；off：不重读）；
                               请求里的 "reread_followup" 可覆盖
   --reader-reread / --no-reader-reread
-                              图在文字前的消息，读完文字后再带着文字把图读一遍（默认关，未训练）；
-                              请求里的 "reread" 可覆盖
+                              图在文字前的消息，读完文字后再带着文字把图读一遍（默认开：用 --reread-frac
+                              训过的读图器明显受益，每张 1344x1344 的图多约 1.9k 个位置；--no-reader-reread
+                              只读一遍）；请求里的 "reread" 可覆盖
 
 运行参数:
   --device {auto,cuda,cpu}    计算设备（默认: auto）

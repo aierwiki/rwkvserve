@@ -199,10 +199,11 @@ def test_engine_greedy_matches_reader_generate(models, fmt):
         ref = vr.generate([{"question": q, "images": [decode_image(u) for u in urls], "fmt": fmt}], max_new=12)[0]
         one = vr.generate([{"question": q, "image": decode_image(IMG_A), "fmt": fmt}], max_new=12)[0]
     runner = ReaderRunner(vr)
+    once = {"reread": False}   # image_first read once, as generate's fmt (the service re-reads it by default)
     with app_client(runner) as client:
-        body = chat(client, [{"role": "user", "content": content}], max_tokens=12)
+        body = chat(client, [{"role": "user", "content": content}], max_tokens=12, **once)
         single = chat(client, [{"role": "user", "content": [content[0], content[1]] if fmt == "qiq"
-                                else [content[0], content[2]]}], max_tokens=12)
+                                else [content[0], content[2]]}], max_tokens=12, **once)
     assert body["choices"][0]["message"]["content"].strip() == ref
     assert single["choices"][0]["message"]["content"].strip() == one
     assert body["usage"]["prompt_tokens"] == runner.render([ChatMessage(role="user", content=content)]).positions

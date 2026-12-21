@@ -186,8 +186,8 @@ def test_engine_greedy_matches_reader_generate_with_several_images(rand, fmt):
     content = [text_part(Q1)] + parts if fmt == "qiq" else parts + [text_part(Q1)]
     with torch.no_grad():
         ref = rand.generate([{"question": Q1, "images": [decode_image(u) for u in urls], "fmt": fmt}], max_new=12)[0]
-    with app_client(ReaderRunner(rand)) as client:
-        body = chat(client, [{"role": "user", "content": content}], max_tokens=12)
+    with app_client(ReaderRunner(rand)) as client:   # "reread": false: image_first read once, as generate's fmt
+        body = chat(client, [{"role": "user", "content": content}], max_tokens=12, reread=False)
     assert body["choices"][0]["message"]["content"].strip() == ref
     assert body["usage"]["prompt_tokens"] == ReaderRunner(rand).render(
         [ChatMessage(role="user", content=content)]).positions

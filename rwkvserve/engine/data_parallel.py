@@ -385,7 +385,7 @@ class DataParallelEngine:
         pp_size: int = 1,
         pp_layers: Optional[List[int]] = None,
         worker_threads: Optional[int] = None,
-        reader_reread: bool = False,
+        reader_reread: bool = True,
         reader_reread_followup: str = "last",
     ):
         """engine_options: extra RWKVEngine arguments (e.g. cuda_graph, cuda_graph_sizes). device: "cuda" (one GPU
@@ -394,7 +394,7 @@ class DataParallelEngine:
         max_batch_size // 4, at least 1). pp_size: pipeline stages per worker (gpu_ids taken pp_size at a time);
         pp_layers: layers per stage. worker_threads: intra-op CPU threads per worker (default: see the module
         docstring). reader_reread / reader_reread_followup: a vision reader's re-read settings in every worker
-        (ModelConfig's fields of the same names)."""
+        (ModelConfig's fields of the same names and defaults: both on)."""
         from rwkvserve.api.model_manager import ModelConfig
 
         if not gpu_ids:

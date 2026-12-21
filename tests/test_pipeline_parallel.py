@@ -487,14 +487,14 @@ def test_reader_service_equals_one_device(reader_dir, aloop):
     request answers as on one device; the second turn of a conversation starts from its cached state (each image
     read once, as on one device)."""
     from rwkvserve.reasoning import ReasoningParserManager
-    from test_data_parallel import READER_CASES, THINK
+    from test_data_parallel import READER_CASES, READER_FIELDS, THINK
     parser = ReasoningParserManager.get_parser("deepseek_r1")
     base = dict(name="reader", path=str(reader_dir), device="cpu", dtype="fp32", max_batch_size=8)
     one = served(aloop, ModelConfig(**base), reasoning_parser=parser)
     split = served(aloop, ModelConfig(**base, pp_devices=["cpu", "cpu"], pp_layers=[1, 3]), reasoning_parser=parser)
     try:
         assert split.pipeline is not None and split.pipeline.layers == [1, 3] and one.pipeline is None
-        cases = [(m, {}) for m in READER_CASES.values()] + [(READER_CASES["two images"], THINK)]
+        cases = [(m, READER_FIELDS.get(k, {})) for k, m in READER_CASES.items()] + [(READER_CASES["two images"], THINK)]
         want = [answer(aloop, one, [m.copy() for m in msgs], **kw) for msgs, kw in cases]
         got = [answer(aloop, split, [m.copy() for m in msgs], **kw) for msgs, kw in cases]
         assert got == want

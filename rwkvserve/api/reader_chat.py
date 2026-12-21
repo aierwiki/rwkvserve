@@ -26,10 +26,15 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
   is recovered, untrained. Cost, per follow-up turn: one more reader pass per re-read image and its positions in
   the sequence again (first + second look: ~1.9k positions for a 1344x1344 image); the turn's prefill runs the
   tower once per distinct image (the State Cache does not keep tower features). Earlier turns stay cached.
-- same-message re-read, OFF by default: a user message whose images come before its text reads them blind, then the
+- same-message re-read, ON by default: a user message whose images come before its text reads them blind, then the
   text, then the same images again, this time with the text (the image twice in the sequence, the reader twice).
-  Untrained it is mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2), so it stays off unless the
-  reader was trained with it (rwkvtune --reread-frac).
+  Untrained it was mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2); trained with it (rwkvtune
+  --reread-frac 0.5, r50), measured 2026-12-21 on 12 benchmarks x 500 questions, the image first: s75000 62.93 read
+  once -> 65.17 re-read (question-first 65.77), UI group 52.2 -> 63.7, DocVQA 58.1 -> 72.1, CountBench 64.6 -> 64.2,
+  MMBench 69.8 -> 69.8 (no loss); s74000 62.65 -> 65.07, with thinking on (4 x 100) 64.05 -> 67.65 (question-first
+  68.47). Cost: one more reader pass per image of an image-first message and the image's positions in the sequence
+  again (~1.9k for a 1344x1344 image). "reread": false (``--no-reader-reread``, YAML reader_reread: false) reads the
+  images once, as before.
 Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup (YAML keys of the
 same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all}``), also in every data-parallel
 worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
@@ -62,7 +67,7 @@ def _extra_field(request, name: str) -> Optional[Any]:
     return None
 
 
-def reread_options(request, reread: bool = False, reread_followup: str = "last") -> Tuple[bool, str]:
+def reread_options(request, reread: bool = True, reread_followup: str = "last") -> Tuple[bool, str]:
     """The re-read layouts of a request, (reread, reread_followup) for ``ReaderRunner.render``: the request's
     "reread" (true / false) and "reread_followup" ("off" / "last" / "all", or true / false) where it sets them, else
     the given server settings. ValueError (HTTP 400) for any other value."""
@@ -80,7 +85,7 @@ def reread_options(request, reread: bool = False, reread_followup: str = "last")
 class ReaderChatService(AsyncChatCompletionService):
     supports_images = True
 
-    def __init__(self, engine, runner, *args, reread: bool = False, reread_followup="last", **kwargs):
+    def __init__(self, engine, runner, *args, reread: bool = True, reread_followup="last", **kwargs):
         """reread / reread_followup: the server settings of the re-read layouts (module docstring); a request's own
         fields override them."""
         if not isinstance(reread, bool):

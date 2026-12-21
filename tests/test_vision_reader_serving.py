@@ -303,7 +303,9 @@ def test_engine_greedy_matches_reader_generate(rand, fmt):
     with torch.no_grad():
         ref = rand.generate([{"question": q, "image": decode_image(IMG_A), "fmt": fmt}], max_new=12)[0]
     with app_client(ReaderRunner(rand)) as client:
-        body = chat(client, [{"role": "user", "content": content}], max_tokens=12)
+        # "reread": false: image_first read once, as generate's fmt (the service re-reads an image-first message by
+        # default: test_vision_reader_chat_reread.py)
+        body = chat(client, [{"role": "user", "content": content}], max_tokens=12, reread=False)
     assert body["choices"][0]["message"]["content"].strip() == ref
     assert body["choices"][0]["finish_reason"] in ("stop", "length")
     with torch.no_grad():   # not vacuous: the answer depends on the image and on the format
