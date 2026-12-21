@@ -20,6 +20,12 @@ Conversation format (``render``), each piece tokenized on its own exactly as in 
                               (``render(reread=True)``: the image-first sequence, then what the question-first
                               layout puts after "User: {q}": every image once more, this time read with the text,
                               and the text again unless the recipe's question_after is off)
+  user, text only, follow-up re-read: [prefix] "User: {q}" (image segment)... "\\n{q}"
+                              (``render(reread_followup=...)``, a later user message without images of its own after
+                              one with images: the question-first layout of a message that brings those images after
+                              its text, so the reader reads them again, this time with q; "\\n{q}" unless the recipe's
+                              question_after is off. Which images: those of the most recent user message that had
+                              images ('last', the default), or every distinct earlier image in order ('all'))
   then                        "\\n\\nAssistant: <think></think" ">"   (">" is forced; generation starts after it)
   earlier assistant replies:  "{content}\\n\\n" right after that forced ">"
 Trained: one image in the first user message, with or without text, and text-only later turns.
@@ -29,7 +35,10 @@ right before that turn's "User:"), system messages ("System: {content}\\n\\n" fi
 marker "\\n\\nAssistant: <think" then the forced ">"; the model has not learned to close its thinking), and the
 re-read layout (an image that came before its question is read a second time once the question is known: the tower
 runs once per image, the reader twice, and the image is in the sequence twice; rwkvtune trains it with --reread-frac,
-the same sequence: tests/test_vision_reader_reread_training.py).
+the same sequence: tests/test_vision_reader_reread_training.py), and the follow-up re-read (an image shared in an
+earlier turn is read once more for every later question that comes without images, with that question: a reader pass
+and the image's positions per follow-up turn; the tower runs once per distinct image of a prefill; rwkvtune does not
+train it: its multi-turn rows have text-only later turns).
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
 Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
 "\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image
@@ -76,6 +85,8 @@ import torch
 
 READER_MODEL_TYPE = "rwkv7_vision_reader"
 STOP = "\n\n"
+# render(reread_followup=...): off, or which earlier images a follow-up question re-reads
+FOLLOWUP_MODES = {False: None, None: None, True: "last", "last": "last", "all": "all"}
 
 
 def is_reader_checkpoint(path) -> bool:
@@ -244,13 +255,28 @@ class ReaderRunner:
         return self.vr.tok
 
     # ------------------------------------------------------------------ rendering
-    def render(self, messages, think: bool = False, reread: bool = False) -> Rendered:
+    def render(self, messages, think: bool = False, reread: bool = False, reread_followup=False) -> Rendered:
         """OpenAI chat messages -> Rendered (raises ValueError for requests the format cannot express).
         reread: a user message whose images come before its text has every image twice: read without the text where
         it stands, and once more, read with the text, after the text (the module docstring's re-read layout). Every
-        other message, and every message without it, is rendered as before."""
+        other message, and every message without it, is rendered as before.
+        reread_followup: False (default: every message as before), True or "last", or "all". A later user message
+        with text and no images of its own, after a user message with images, is laid out as a question-first message
+        that brings those images after its text (the module docstring's follow-up re-read): the images of the most
+        recent user message that had images ("last"), or every distinct earlier image in order of first appearance
+        ("all"). Every such message of the conversation is laid out this way, so the rendering of a conversation
+        starts with that of its earlier turns (the State Cache prefix). Its readings count toward ``max_images``:
+        when they do not all fit, the most recent images that fit are re-read, and when none fits the message is text,
+        as without the option (a follow-up question itself never fails because of the limit; a later message with
+        new images reaches it sooner). The images are not inspected again (one header read per URL and rendering);
+        the prefill runs the tower once per distinct image."""
         from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
 
+        try:
+            followup = FOLLOWUP_MODES[reread_followup]
+        except (KeyError, TypeError):
+            raise ValueError(f"reread_followup must be one of False, True, 'last', 'all', not {reread_followup!r}") \
+                from None
         vr, tok = self.vr, self.vr.tok
         P = 0 if vr.reader.prefix is None else vr.reader.prefix.shape[0]
         # learned image boundary vectors: one key per delimiter, standing for as many positions as its tokens
@@ -264,10 +290,17 @@ class ReaderRunner:
         out = Rendered(keys=[])
         keys = out.keys
         seen_urls: Dict[str, ImageRef] = {}
+        shown: List[List[str]] = []   # the image URLs of every user message so far that had images (reread_followup)
         for i, (role, parts) in enumerate(turns):
             texts = [t for kind, t in parts if kind == "text" and t.strip()]
             urls = [t for kind, t in parts if kind == "image"]
             text = clean_question("\n".join(texts))
+            if role == "user" and urls:
+                shown.append(urls)
+            elif role == "user" and followup and text and shown:
+                # A follow-up question: the earlier images come with it, after its text (the parts only say where
+                # the text is: first, so the question-first layout below).
+                urls = self._followup_urls(shown, followup, len(out.images))
             if role == "system":
                 if i != 0:
                     raise ValueError("System messages are only supported at the start of the conversation")
@@ -316,6 +349,14 @@ class ReaderRunner:
         out.positions = sum(map(_key_positions, keys))
         out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
         return out
+
+    def _followup_urls(self, shown: List[List[str]], mode: str, used: int) -> List[str]:
+        """The images a follow-up question re-reads (``render``'s reread_followup): those of the last message that
+        had images ("last") or every distinct one so far ("all"), the most recent ones that fit in ``max_images``
+        after the ``used`` readings of the conversation before it (none: [])."""
+        urls = shown[-1] if mode == "last" else list(dict.fromkeys(u for message in shown for u in message))
+        room = self.max_images - used
+        return urls[max(0, len(urls) - room):] if room > 0 else []
 
     def _inspect(self, url) -> ImageRef:
         from PIL import Image, UnidentifiedImageError
