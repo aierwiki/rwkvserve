@@ -337,6 +337,9 @@ def _worker_stats(loaded, tasks) -> Dict[str, Any]:
     runner = getattr(loaded.chat_service, "runner", None)
     if runner is not None and getattr(runner, "_batcher", None) is not None:
         out["prefill_batcher"] = dict(runner._batcher.stats)
+    if hasattr(loaded.chat_service, "reread_followup"):   # a vision reader's re-read settings (requests may override)
+        out["reader_reread"] = {"reread": loaded.chat_service.reread,
+                                "reread_followup": loaded.chat_service.reread_followup}
     if loaded.pipeline is not None:
         out["pipeline"] = loaded.pipeline.describe()
     out["gpu_memory"] = gpu_memory()
@@ -382,13 +385,16 @@ class DataParallelEngine:
         pp_size: int = 1,
         pp_layers: Optional[List[int]] = None,
         worker_threads: Optional[int] = None,
+        reader_reread: bool = False,
+        reader_reread_followup: str = "last",
     ):
         """engine_options: extra RWKVEngine arguments (e.g. cuda_graph, cuda_graph_sizes). device: "cuda" (one GPU
         per worker) or "cpu" (tests). worker_init: see the module docstring. affinity_slack: in-flight requests a
         conversation's worker may have above the least loaded one before the conversation moves (default
         max_batch_size // 4, at least 1). pp_size: pipeline stages per worker (gpu_ids taken pp_size at a time);
         pp_layers: layers per stage. worker_threads: intra-op CPU threads per worker (default: see the module
-        docstring)."""
+        docstring). reader_reread / reader_reread_followup: a vision reader's re-read settings in every worker
+        (ModelConfig's fields of the same names)."""
         from rwkvserve.api.model_manager import ModelConfig
 
         if not gpu_ids:
@@ -426,6 +432,7 @@ class DataParallelEngine:
             cuda_graph=bool(options.pop("cuda_graph", False)), cuda_graph_sizes=options.pop("cuda_graph_sizes", None),
             engine_kwargs=options, pp_size=pp_size, pp_devices=pp_devices,
             pp_layers=list(pp_layers) if pp_layers else None,
+            reader_reread=reader_reread, reader_reread_followup=reader_reread_followup,
         )
         self.reasoning_parser = reasoning_parser
         self.worker_init = worker_init if worker_init is not None else os.environ.get(WORKER_INIT_ENV) or None
@@ -479,7 +486,8 @@ class DataParallelEngine:
             cache_config=cache_config, engine_options=config.engine_options, device=device,
             enable_lora=config.enable_lora, lora_modules=config.lora_modules, reasoning_parser=reasoning_parser,
             pp_size=config.stages, pp_layers=config.pp_layers,
-            worker_threads=getattr(config, "dp_worker_threads", None), **kwargs,
+            worker_threads=getattr(config, "dp_worker_threads", None),
+            reader_reread=config.reader_reread, reader_reread_followup=config.reader_reread_followup, **kwargs,
         )
 
     def _gpus(self, rank: int) -> str:
@@ -823,7 +831,7 @@ class DataParallelEngine:
 
     async def worker_stats(self, timeout: float = 10.0) -> List[Optional[Dict[str, Any]]]:
         """Per worker (None if dead): handler tasks, engine sequences and free slots, State Cache and image-prefill
-        statistics, as the worker sees them."""
+        statistics, a vision reader's re-read settings, as the worker sees them."""
         async def one(rank):
             if not self._alive[rank] or self._state != "running":
                 return None

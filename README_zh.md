@@ -224,6 +224,15 @@ Reasoning 参数:
   --enable-reasoning          启用 reasoning 内容提取
   --reasoning-parser NAME     解析器名称（默认: deepseek_r1）
 
+视觉读图器参数（rwkv7_vision_reader）:
+  --reader-reread-followup {off,last,all}
+                              后面某轮只有文字、没有自己的图时，带着这个问题把对话里的图再读一遍（默认 last：
+                              最近一条带图用户消息的图；all：之前出现过的每张图；off：不重读）；
+                              请求里的 "reread_followup" 可覆盖
+  --reader-reread / --no-reader-reread
+                              图在文字前的消息，读完文字后再带着文字把图读一遍（默认关，未训练）；
+                              请求里的 "reread" 可覆盖
+
 运行参数:
   --device {auto,cuda,cpu}    计算设备（默认: auto）
   --dtype {fp32,fp16,bf16}    模型精度

@@ -1,7 +1,7 @@
 """Chat completions for question-first vision reader models (``rwkv7_vision_reader``).
 
 Flow of a request:
-1. render the messages in the reader's training format (``ReaderRunner.render``);
+1. render the messages in the reader's training format (``ReaderRunner.render``), with the re-read layouts below;
 2. text only: the token ids go to the engine exactly like a base-model request;
 3. with images: look up the longest cached prefix of the rendered conversation (State Cache keys are token ids
    plus ("prefix", P) / ("image", sha256, question) entries, and ("open", n) / ("close", n) ones for a reader with
@@ -11,14 +11,37 @@ Flow of a request:
    the engine's decoding), then hand the state and the remaining text (at least the forced ">") to the engine, which
    batches it with everything else;
 4. the engine caches the state after each prompt, so the next turn of the conversation only prefills the new
-   messages (its rendering starts with this one's).
+   messages (its rendering starts with this one's, with or without the re-read layouts).
 Sampling, streaming, stop strings, n and the reasoning parser are the shared chat service's.
+
+Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkvserve.inference.vision_reader):
+- follow-up re-read, ON by default ("last"): a later user message with text and no image of its own re-reads the
+  conversation's images with that text, laid out like a question-first message: the images of the latest user
+  message that had images ("last"), every distinct earlier image ("all"), or none ("off": the turn is plain text).
+  This is the agent case: a screenshot shared as context, the question a few turns later. The reader has only seen
+  the image with the first turn's text (or blind); re-reading it with the actual question recovers what a
+  question-first turn gets. Measured 2026-12-21 (checkpoint r49 s73000, turn 1 "describe the image", turn 2 the
+  benchmark question), MMBench / MMStar / RealWorldQA / ChartQA: 66.5 / 38 / 45.5 / 57.5 without it, 71.0 / 40.0 /
+  47.5 / 69.5 with it, against 70.5 / 38 / 47.5 / 69.0 with the question in the first turn: the whole follow-up loss
+  is recovered, untrained. Cost, per follow-up turn: one more reader pass per re-read image and its positions in
+  the sequence again (first + second look: ~1.9k positions for a 1344x1344 image); the turn's prefill runs the
+  tower once per distinct image (the State Cache does not keep tower features). Earlier turns stay cached.
+- same-message re-read, OFF by default: a user message whose images come before its text reads them blind, then the
+  text, then the same images again, this time with the text (the image twice in the sequence, the reader twice).
+  Untrained it is mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2), so it stays off unless the
+  reader was trained with it (rwkvtune --reread-frac).
+Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup (YAML keys of the
+same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all}``), also in every data-parallel
+worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
+``"reread": true|false`` and ``"reread_followup": "off"|"last"|"all"`` (or true = "last" / false = "off"); null or
+absent: the server's. Any other value is rejected (HTTP 400).
 """
 
 import asyncio
+from typing import Any, Optional, Tuple
 
 from rwkvserve.api.async_serving_chat import AsyncChatCompletionService, PreparedPrompt
-from rwkvserve.inference.vision_reader import STOP
+from rwkvserve.inference.vision_reader import STOP, followup_setting
 
 
 def wants_thinking(request) -> bool:
@@ -30,17 +53,48 @@ def wants_thinking(request) -> bool:
     return False
 
 
+def _extra_field(request, name: str) -> Optional[Any]:
+    """A field the request carries beyond the OpenAI ones: at the top level of the body (``model_extra``), else in
+    ``extra_body``; None when absent or null."""
+    for source in (request.model_extra or {}, request.extra_body or {}):
+        if source.get(name) is not None:
+            return source[name]
+    return None
+
+
+def reread_options(request, reread: bool = False, reread_followup: str = "last") -> Tuple[bool, str]:
+    """The re-read layouts of a request, (reread, reread_followup) for ``ReaderRunner.render``: the request's
+    "reread" (true / false) and "reread_followup" ("off" / "last" / "all", or true / false) where it sets them, else
+    the given server settings. ValueError (HTTP 400) for any other value."""
+    value = _extra_field(request, "reread")
+    if value is not None:
+        if not isinstance(value, bool):
+            raise ValueError(f"reread must be true or false, not {value!r}")
+        reread = value
+    value = _extra_field(request, "reread_followup")
+    if value is not None:
+        reread_followup = followup_setting(value)
+    return reread, reread_followup
+
+
 class ReaderChatService(AsyncChatCompletionService):
     supports_images = True
 
-    def __init__(self, engine, runner, *args, **kwargs):
+    def __init__(self, engine, runner, *args, reread: bool = False, reread_followup="last", **kwargs):
+        """reread / reread_followup: the server settings of the re-read layouts (module docstring); a request's own
+        fields override them."""
+        if not isinstance(reread, bool):
+            raise ValueError(f"reread must be True or False, not {reread!r}")
+        self.reread = reread
+        self.reread_followup = followup_setting(reread_followup)
         super().__init__(engine, *args, **kwargs)
         self.runner = runner
 
     async def _prepare_prompt(self, request) -> PreparedPrompt:
         think = wants_thinking(request)
+        reread, followup = reread_options(request, self.reread, self.reread_followup)
         loop = asyncio.get_running_loop()
-        rendered = await loop.run_in_executor(None, self.runner.render, request.messages, think)
+        rendered = await loop.run_in_executor(None, self.runner.render, request.messages, think, reread, followup)
         common = dict(prompt_tokens=rendered.positions,
                       extra_stop=[STOP],      # answers end with "\n\n", also when it is not a single token
                       stop_token_ids=[0],     # end of document

@@ -344,6 +344,27 @@ Use --pp N to split each model's layers across N GPUs in one process:
         help="Reasoning parser to use (default: deepseek_r1). Available: deepseek_r1, think",
     )
 
+    reader_group = parser.add_argument_group("Vision reader arguments (rwkv7_vision_reader checkpoints)")
+    reader_group.add_argument(
+        "--reader-reread-followup",
+        type=str,
+        default=None,
+        choices=["off", "last", "all"],
+        help="A later question without images of its own re-reads the conversation's images with that question: "
+             "those of the latest user message with images (last, the default), every distinct one (all), or none "
+             "(off). Costs a reader pass and the image's positions (~1.9k for 1344x1344) per image per follow-up "
+             "turn; recovered the whole follow-up loss untrained (MMBench 66.5 -> 71.0). A request's "
+             "\"reread_followup\" overrides it. Also the YAML key reader_reread_followup",
+    )
+    reader_group.add_argument(
+        "--reader-reread",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="A message whose images come before its text reads them blind, then the text, then the images again "
+             "with the text (default off: untrained it is mixed). A request's \"reread\" overrides it. Also the "
+             "YAML key reader_reread",
+    )
+
     runtime_group = parser.add_argument_group("Runtime arguments")
     runtime_group.add_argument(
         "--device",
@@ -641,6 +662,11 @@ Use --pp N to split each model's layers across N GPUs in one process:
             if args.dp_worker_threads < 1:
                 parser.error("--dp-worker-threads must be at least 1")
             config.dp_worker_threads = args.dp_worker_threads
+        # a model file's reader settings hold unless the flag is given
+        if args.reader_reread is not None:
+            config.reader_reread = args.reader_reread
+        if args.reader_reread_followup is not None:
+            config.reader_reread_followup = args.reader_reread_followup
 
     api_keys = args.api_keys or []
     log_requests = args.log_requests

@@ -39,6 +39,8 @@ the same sequence: tests/test_vision_reader_reread_training.py), and the follow-
 earlier turn is read once more for every later question that comes without images, with that question: a reader pass
 and the image's positions per follow-up turn; the tower runs once per distinct image of a prefill; rwkvtune does not
 train it: its multi-turn rows have text-only later turns).
+``render`` lays out neither re-read unless asked; the chat service (rwkvserve.api.reader_chat) asks for the follow-up
+re-read ('last') by default and leaves the same-message re-read off: both are server settings and request fields.
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
 Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
 "\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image
@@ -86,7 +88,20 @@ import torch
 READER_MODEL_TYPE = "rwkv7_vision_reader"
 STOP = "\n\n"
 # render(reread_followup=...): off, or which earlier images a follow-up question re-reads
-FOLLOWUP_MODES = {False: None, None: None, True: "last", "last": "last", "all": "all"}
+FOLLOWUP_MODES = {False: None, None: None, "off": None, True: "last", "last": "last", "all": "all"}
+# The follow-up re-read as a serving setting (ModelConfig.reader_reread_followup, serve --reader-reread-followup, a
+# chat request's "reread_followup"): one of these names (``followup_setting``)
+FOLLOWUP_SETTINGS = ("off", "last", "all")
+
+
+def followup_setting(value, name: str = "reread_followup") -> str:
+    """A follow-up re-read setting -> "off", "last" or "all" (what ``render`` takes as reread_followup): one of those
+    names, or a boolean (True = "last"; YAML reads a bare off / on as a boolean). ValueError for anything else."""
+    if isinstance(value, bool):
+        return "last" if value else "off"
+    if isinstance(value, str) and value in FOLLOWUP_SETTINGS:
+        return value
+    raise ValueError(f"{name} must be one of 'off', 'last', 'all', not {value!r}")
 
 
 def is_reader_checkpoint(path) -> bool:
@@ -260,7 +275,8 @@ class ReaderRunner:
         reread: a user message whose images come before its text has every image twice: read without the text where
         it stands, and once more, read with the text, after the text (the module docstring's re-read layout). Every
         other message, and every message without it, is rendered as before.
-        reread_followup: False (default: every message as before), True or "last", or "all". A later user message
+        reread_followup: False (default: every message as before; also None or "off"), True or "last", or "all"
+        (the chat service passes its setting here, "last" by default: rwkvserve.api.reader_chat). A later user message
         with text and no images of its own, after a user message with images, is laid out as a question-first message
         that brings those images after its text (the module docstring's follow-up re-read): the images of the most
         recent user message that had images ("last"), or every distinct earlier image in order of first appearance
@@ -275,8 +291,8 @@ class ReaderRunner:
         try:
             followup = FOLLOWUP_MODES[reread_followup]
         except (KeyError, TypeError):
-            raise ValueError(f"reread_followup must be one of False, True, 'last', 'all', not {reread_followup!r}") \
-                from None
+            raise ValueError(f"reread_followup must be one of False, True, 'off', 'last', 'all', not "
+                             f"{reread_followup!r}") from None
         vr, tok = self.vr, self.vr.tok
         P = 0 if vr.reader.prefix is None else vr.reader.prefix.shape[0]
         # learned image boundary vectors: one key per delimiter, standing for as many positions as its tokens

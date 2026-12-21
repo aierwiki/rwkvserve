@@ -318,10 +318,13 @@ def test_multi_turn_equals_single_prefill_and_reuses_the_image_state(rand):
     calls = counting(runner)
     q1, q2 = "Describe the image.", "And the colours?"
     turn1 = [{"role": "user", "content": [text_part(q1), image_part(IMG_B)]}]
+    # The training layout of a text-only later turn: without the follow-up re-read (on by default since 12-21, it
+    # reads the image again with q2: test_vision_reader_chat_reread.py)
+    off = {"reread_followup": "off"}
     with app_client(runner) as client:
         a1 = chat(client, turn1, max_tokens=10)["choices"][0]["message"]["content"]
         turn2 = turn1 + [{"role": "assistant", "content": a1}, {"role": "user", "content": q2}]
-        body = chat(client, turn2, max_tokens=10)
+        body = chat(client, turn2, max_tokens=10, **off)
         a2 = body["choices"][0]["message"]["content"]
         assert calls == [0], "turn 2 must start from the cached turn-1 state, not re-read the image"
         from rwkvserve.api import api_server
@@ -347,7 +350,7 @@ def test_multi_turn_equals_single_prefill_and_reuses_the_image_state(rand):
     runner2 = ReaderRunner(rand)
     calls2 = counting(runner2)
     with app_client(runner2, cache_level="none") as client:
-        assert chat(client, turn2, max_tokens=10)["choices"][0]["message"]["content"] == a2
+        assert chat(client, turn2, max_tokens=10, **off)["choices"][0]["message"]["content"] == a2
     assert calls2 == [0]
 
 

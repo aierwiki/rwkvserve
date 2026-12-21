@@ -234,6 +234,17 @@ Concurrent requests share their image prefills: the requests waiting at a moment
 
 Trained: one image in the first user message (text before the image: the reader sees the question; image first: it does not), text-only later turns. Served but **not trained yet**: several images in one message, images in later turns, system messages, and thinking mode (`"chat_template_kwargs": {"enable_thinking": true}`; the model has not learned to close its thinking). Direct answers are the default.
 
+Re-reading images (prompt layouts of the reader chat; server settings, overridable per request):
+
+| Option | Default | What it does |
+|--------|---------|--------------|
+| Follow-up re-read: `--reader-reread-followup {off,last,all}`, YAML `reader_reread_followup`, request `"reread_followup"` | `last` (on) | A later user message with text and no image of its own re-reads the conversation's images *with that question*, laid out like a question-first message: the images of the latest user message that had images (`last`), every distinct earlier image (`all`), or none (`off`: the turn is plain text, as before). |
+| Same-message re-read: `--reader-reread` / `--no-reader-reread`, YAML `reader_reread`, request `"reread"` | off | A user message whose images come before its text reads them blind, then the text, then the same images again, this time with the text. |
+
+The follow-up re-read is the agent case: a screenshot shared as context, the question a few turns later. The reader only saw the image with the first turn's text, so without it a follow-up question loses accuracy; on checkpoint r49 s73000 (turn 1 "describe the image", turn 2 the benchmark question) MMBench / MMStar / RealWorldQA / ChartQA were 66.5 / 38 / 45.5 / 57.5 without it and 71.0 / 40.0 / 47.5 / 69.5 with it, against 70.5 / 38 / 47.5 / 69.0 with the question in the first turn: the whole loss is recovered, with no training. Cost per follow-up turn: one more reader pass per re-read image, the image's positions in the sequence again (first and second look: about 1.9k positions for a 1344x1344 image) and a tower pass per distinct image; earlier turns stay in the State Cache (each turn's rendering starts with the previous one's). The same-message re-read is untrained and mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2), so it is off unless the reader was trained for it (rwkvtune `--reread-frac`).
+
+Per request, at the top level of the body or in `extra_body` (OpenAI SDK: `extra_body={"reread_followup": "off"}`): `"reread": true|false`, `"reread_followup": "off"|"last"|"all"` (`true` = `"last"`, `false` = `"off"`); absent or `null` = the server's setting; any other value is a 400 error. Data-parallel workers get the server settings too (`DataParallelEngine.worker_stats()` reports them per worker as `reader_reread`).
+
 ### Visual regions
 
 A registered vision runner with region support accepts an optional `image_url.region` in `/v1/chat/completions`. Use `[left, top, right, bottom]` coordinates normalized to the full image, for example `[0.25, 0.5, 0.5, 0.75]`, alongside the inline image `url`. The runner encodes the full image and selects the visual features inside the requested region. Multiple parts can refer to the same inline image with different regions.
@@ -260,6 +271,15 @@ LoRA:
 Reasoning:
   --enable-reasoning          Enable reasoning content extraction
   --reasoning-parser NAME     Parser name (default: deepseek_r1)
+
+Vision reader (rwkv7_vision_reader):
+  --reader-reread-followup {off,last,all}
+                              A later question without images re-reads the conversation's images with it
+                              (default last: the latest user message's images; all: every distinct one);
+                              a request's "reread_followup" overrides it
+  --reader-reread / --no-reader-reread
+                              An image-first message reads its images again after its text (default off,
+                              untrained); a request's "reread" overrides it
 
 Runtime:
   --device {auto,cuda,cpu,npu}    Compute device (default: auto)

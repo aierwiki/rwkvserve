@@ -10,9 +10,9 @@ Checked here:
   and under concurrency; n > 1, streaming, completions, LoRA adapters, a reasoning parser, explicit nulls
   (max_tokens: null must not become the default 100), vision reader requests (one image, image first, several
   images, text between images, text only, thinking mode, multi-turn with the image state reused, an image in a
-  later turn);
-- routing: least outstanding requests with round-robin ties; the next turn of a conversation on its worker (an
-  image is read once, as in one process); affinity yields to load;
+  later turn), a reader's re-read settings in every worker;
+- routing: least outstanding requests with round-robin ties; the next turn of a conversation on its worker (its
+  history is not prefilled again, as in one process); affinity yields to load;
 - failures: an exception in a worker is an error for that request only (also before the first stream chunk, also for
   a rejected stream: 400, not an empty 200); a worker that dies fails its in-flight requests, leaves the rotation and
   shows in the stats; a worker that fails to load fails the start with its error; a client that goes away aborts its
@@ -736,7 +736,8 @@ def test_reader_outputs_equal_the_in_process_service(reader_ref, reader_api, alo
     """Vision reader checkpoints on several GPUs (previously refused): every worker loads the reader as one device
     does and answers every kind of request with the in-process service's greedy output; the reasoning parser and the
     request's extra fields (chat_template_kwargs) reach the workers; the second turn of a conversation runs on the
-    worker that read its image and starts from its cached state (the image is read once, as in one process)."""
+    worker that read its image and starts from its cached state (the history is not prefilled again, as in one
+    process; the follow-up re-read, on by default, reads the image once more with the new question in both)."""
     client, app, loaded = reader_api
     bodies = [reader_body(m) for m in READER_CASES.values()] + [reader_body(READER_CASES["two images"], **THINK)]
     want = [ref_answer(aloop, reader_ref, b) for b in bodies]
@@ -785,3 +786,41 @@ def test_reader_streaming_and_errors_through_the_api(reader_ref, reader_api, alo
     assert health["status"] == "ok" and health["data_parallel_models"] == ["reader"]
     stats = client.get("/dp/stats").json()["data_parallel_engines"]["reader"]
     assert stats["alive_workers"] == 2 and stats["pending_requests"] == 0
+
+
+def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api, aloop):
+    """A vision reader's re-read settings (ModelConfig.reader_reread / reader_reread_followup, 2026-12-21) are the
+    chat service's in every worker: the defaults (follow-up re-read "last", same-message re-read off), and others
+    given to the model config; a request's own fields still override them in the worker."""
+    from rwkvserve.api.protocol import ChatMessage
+    from rwkvserve.inference.vision_reader import ReaderRunner
+
+    client, _, loaded = reader_api
+    stats = client.portal.call(loaded.data_parallel_engine.worker_stats)
+    assert [s["reader_reread"] for s in stats] == [{"reread": False, "reread_followup": "last"}] * 2
+
+    config = reader_config(reader_dir, GPUS)
+    config.reader_reread, config.reader_reread_followup = True, "off"
+    dp = load(config, "dp_helpers:reader_worker")
+    try:
+        run(aloop, dp.chat_service.ensure_started())
+        stats = run(aloop, dp.data_parallel_engine.worker_stats())
+        assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "off"}] * 2
+        runner = ReaderRunner(rand)   # the same reader: the prompt each request must have been rendered to
+        conv = READER_CASES["image first"] + [{"role": "assistant", "content": "Shapes."},
+                                              {"role": "user", "content": "What colour are they?"}]
+        got, want = [], []
+        for fields, kw in (({}, {"reread": True}),
+                           ({"reread": False}, {}),
+                           ({"reread_followup": "last"}, {"reread": True, "reread_followup": "last"})):
+            response = run(aloop, dp.chat_service.create_chat_completion(
+                ChatCompletionRequest(**reader_body(conv, max_tokens=4, **fields))))
+            assert not isinstance(response, ErrorResponse), response
+            got.append(response.usage.prompt_tokens)
+            want.append(runner.render([ChatMessage(**m) for m in conv], **kw).positions)
+        assert got == want and len(set(want)) == 3
+        response = run(aloop, dp.chat_service.create_chat_completion(
+            ChatCompletionRequest(**reader_body(conv, reread_followup="both"))))
+        assert isinstance(response, ErrorResponse) and "reread_followup" in response.message
+    finally:
+        run(aloop, dp.data_parallel_engine.shutdown())

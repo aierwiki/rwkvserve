@@ -69,9 +69,21 @@ class ModelConfig:
     # min(4, cores // workers): rwkvserve.engine.data_parallel)
     dp_worker_threads: Optional[int] = None
 
+    # Vision reader checkpoints (rwkv7_vision_reader): the chat service's re-read layouts (rwkvserve.api.reader_chat),
+    # which a request can override with its "reread" / "reread_followup" fields. reader_reread: an image-first
+    # message reads its images again after its text, with the text (untrained: off). reader_reread_followup: a later
+    # question without images of its own re-reads the conversation's images with that question: "last" (the latest
+    # user message with images), "all" (every distinct one) or "off". Other models ignore both.
+    reader_reread: bool = False
+    reader_reread_followup: str = "last"
+
     def __post_init__(self):
         if self.device == "auto":
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        from rwkvserve.inference.vision_reader import followup_setting
+        if not isinstance(self.reader_reread, bool):
+            raise ValueError(f"reader_reread must be true or false, not {self.reader_reread!r}")
+        self.reader_reread_followup = followup_setting(self.reader_reread_followup, "reader_reread_followup")
         if self.pp_devices and len(self.pp_devices) > 1 and self.pp_size == 1:
             self.pp_size = len(self.pp_devices)
 
@@ -171,6 +183,8 @@ class ModelConfig:
             pp_devices=config_dict.get("pp_devices"),
             pp_layers=config_dict.get("pp_layers"),
             dp_worker_threads=config_dict.get("dp_worker_threads"),
+            reader_reread=config_dict.get("reader_reread", False),
+            reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
         )
 
     @property
@@ -282,14 +296,18 @@ class ModelManager:
     
     def register_reader_runner(self, name: str, runner: Any, *, config: Optional[ModelConfig] = None) -> LoadedModel:
         """Register a loaded vision reader (``rwkv7_vision_reader``): its RWKV runs in a normal engine, image
-        segments are prefilled by the runner."""
+        segments are prefilled by the runner. The chat service's re-read layouts come from the config
+        (reader_reread / reader_reread_followup; default: follow-up re-read "last", same-message re-read off)."""
         from rwkvserve.api.reader_chat import ReaderChatService
 
         if name in self._models:
             raise ValueError(f"Model '{name}' is already loaded")
         config = config or ModelConfig(name=name, path="", device=str(runner.device), max_batch_size=32)
+        print(f"Vision reader re-read: follow-up {config.reader_reread_followup}, "
+              f"same message {'on' if config.reader_reread else 'off'} (requests may override)")
         loaded = self._build_engine_services(config, runner.model, runner.tokenizer, ReaderChatService,
-                                             runner=runner)
+                                             runner=runner, reread=config.reader_reread,
+                                             reread_followup=config.reader_reread_followup)
         self._register(loaded)
         return loaded
 
@@ -551,6 +569,10 @@ class ModelManager:
           - name: model2
             path: /path/to/model2
             device: cuda:1
+          - name: reader
+            path: /path/to/reader_export
+            reader_reread_followup: last   # vision readers: off / last / all (default last)
+            reader_reread: false           # vision readers (default false)
 
         default_model: model1  # optional
         ```

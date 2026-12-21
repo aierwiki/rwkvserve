@@ -217,7 +217,8 @@ def test_later_turn_starts_from_the_cached_state(models):
     with app_client(runner) as client:
         a1 = chat(client, turn1, max_tokens=10)["choices"][0]["message"]["content"]
         turn2 = turn1 + [{"role": "assistant", "content": a1}, {"role": "user", "content": q2}]
-        body = chat(client, turn2, max_tokens=10)
+        # the training layout of a text-only later turn: without the follow-up re-read (on by default since 12-21)
+        body = chat(client, turn2, max_tokens=10, reread_followup="off")
         assert calls == [0], "turn 2 must start from the cached turn-1 state, not re-read the image"
         from rwkvserve.api import api_server
         keys2 = runner.render([ChatMessage(**m) for m in turn2]).keys
