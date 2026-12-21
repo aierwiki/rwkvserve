@@ -247,6 +247,8 @@ The same-message re-read is for the image first, question after case (a screensh
 
 Per request, at the top level of the body or in `extra_body` (OpenAI SDK: `extra_body={"reread_followup": "off"}`): `"reread": true|false`, `"reread_followup": "off"|"last"|"all"` (`true` = `"last"`, `false` = `"off"`); absent or `null` = the server's setting; any other value is a 400 error. Data-parallel workers get the server settings too (`DataParallelEngine.worker_stats()` reports them per worker as `reader_reread`).
 
+`"reread_strip": W` (same places) lays the readings a re-read adds out in vertical strips of W columns, each row by row, instead of row by row over the whole width (`1` = column by column, `0` = row by row). Absent or `null` = as the reader was trained (its recipe's `reread_strip`, rwkvtune `--reread-strip`; normally row by row). There is no server setting for it.
+
 ### Visual regions
 
 A registered vision runner with region support accepts an optional `image_url.region` in `/v1/chat/completions`. Use `[left, top, right, bottom]` coordinates normalized to the full image, for example `[0.25, 0.5, 0.5, 0.75]`, alongside the inline image `url`. The runner encodes the full image and selects the visual features inside the requested region. Multiple parts can refer to the same inline image with different regions.

@@ -4,8 +4,8 @@ Flow of a request:
 1. render the messages in the reader's training format (``ReaderRunner.render``), with the re-read layouts below;
 2. text only: the token ids go to the engine exactly like a base-model request;
 3. with images: look up the longest cached prefix of the rendered conversation (State Cache keys are token ids
-   plus ("prefix", P) / ("image", sha256, question) entries, and ("open", n) / ("close", n) ones for a reader with
-   learned image boundary vectors), decode the images of whatever image segments are not
+   plus ("prefix", P) / ("image", sha256, question[, strip width]) entries, and ("open", n) / ("close", n) ones for a
+   reader with learned image boundary vectors), decode the images of whatever image segments are not
    cached (executor thread), prefill them (tower + reader + one RWKV pass) batched with the other requests waiting
    for an image prefill (``ReaderRunner.prefill_async``: a worker thread, on its own CUDA stream on GPUs, overlapping
    the engine's decoding), then hand the state and the remaining text (at least the forced ">") to the engine, which
@@ -40,13 +40,17 @@ same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last
 worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
 ``"reread": true|false`` and ``"reread_followup": "off"|"last"|"all"`` (or true = "last" / false = "off"); null or
 absent: the server's. Any other value is rejected (HTTP 400).
+Strip order: the readings these layouts add are laid out as the reader was trained (the recipe's ``reread_strip``,
+columns per vertical strip; 0: row by row). A request's ``"reread_strip": W`` overrides it (a non-negative integer; for
+trying widths on a checkpoint trained without one).
 """
 
 import asyncio
+import functools
 from typing import Any, Optional, Tuple
 
 from rwkvserve.api.async_serving_chat import AsyncChatCompletionService, PreparedPrompt
-from rwkvserve.inference.vision_reader import STOP, followup_setting
+from rwkvserve.inference.vision_reader import STOP, followup_setting, strip_setting
 
 
 def wants_thinking(request) -> bool:
@@ -82,6 +86,13 @@ def reread_options(request, reread: bool = True, reread_followup: str = "last") 
     return reread, reread_followup
 
 
+def strip_option(request) -> dict:
+    """``ReaderRunner.render``'s reread_strip as the request sets it ("reread_strip": columns per strip), else {}: the
+    recipe's. ValueError (HTTP 400) for a value that is not a non-negative integer."""
+    value = _extra_field(request, "reread_strip")
+    return {} if value is None else {"reread_strip": strip_setting(value)}
+
+
 class ReaderChatService(AsyncChatCompletionService):
     supports_images = True
 
@@ -99,7 +110,9 @@ class ReaderChatService(AsyncChatCompletionService):
         think = wants_thinking(request)
         reread, followup = reread_options(request, self.reread, self.reread_followup)
         loop = asyncio.get_running_loop()
-        rendered = await loop.run_in_executor(None, self.runner.render, request.messages, think, reread, followup)
+        render = functools.partial(self.runner.render, request.messages, think, reread, followup,
+                                   **strip_option(request))
+        rendered = await loop.run_in_executor(None, render)
         common = dict(prompt_tokens=rendered.positions,
                       extra_stop=[STOP],      # answers end with "\n\n", also when it is not a single token
                       stop_token_ids=[0],     # end of document

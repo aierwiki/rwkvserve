@@ -42,6 +42,11 @@ train it: its multi-turn rows have text-only later turns).
 ``render`` lays out neither re-read unless asked; the chat service (rwkvserve.api.reader_chat) asks for both by
 default, the follow-up re-read ('last') and the same-message re-read (a reader trained with --reread-frac gains from
 it: the numbers are in that module's docstring): both are server settings and request fields.
+Strip order (the recipe's ``reread_strip`` W, rwkvtune's --reread-strip; ``render(reread_strip=W)`` overrides it, e.g.
+to try widths on a checkpoint trained without one): the second reading of an image, the one with the question, of both
+re-read layouts is laid out in vertical strips of W columns instead of row by row (``modules.strip_order``; W = 1:
+column by column). The reader's vectors and every count are the same, only the order RWKV reads them in changes; its
+key says W, so a cached state is never taken for another order's. 0 (a recipe without it): everything as before.
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
 Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
 "\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image
@@ -105,6 +110,13 @@ def followup_setting(value, name: str = "reread_followup") -> str:
     raise ValueError(f"{name} must be one of 'off', 'last', 'all', not {value!r}")
 
 
+def strip_setting(value, name: str = "reread_strip") -> int:
+    """A strip width (columns; 0 = row by row) as given in a request or an option. ValueError for anything else."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a number of columns (0 or more), not {value!r}")
+    return value
+
+
 def is_reader_checkpoint(path) -> bool:
     config = os.path.join(str(path), "config.json")
     if not os.path.isfile(config):
@@ -142,6 +154,7 @@ class ImageRef:
     question: str          # what the reader sees ("" when blind)
     blind: bool
     size: Tuple[int, int]  # (width, height) from the header
+    strip: int = 0         # columns per strip of a re-read's second reading (0: row by row)
 
 
 @dataclass
@@ -150,8 +163,9 @@ class Rendered:
 
     keys: one entry per input unit, also the State Cache key: a token id, ("prefix", P) for the learned prefix
     vectors, ("image", sha256, question seen by the reader) for an image's embeddings (first + second look:
-    ``ReaderRunner.image_positions``), and for a reader with learned image boundary vectors ("open", n) / ("close", n)
-    for the n vectors that stand in for an image delimiter's n tokens.
+    ``ReaderRunner.image_positions``; one read in strips of W columns has W as a fourth entry), and for a reader with
+    learned image boundary vectors ("open", n) / ("close", n) for the n vectors that stand in for an image delimiter's
+    n tokens.
     """
     keys: List[Any]
     images: List[ImageRef] = field(default_factory=list)
@@ -271,7 +285,8 @@ class ReaderRunner:
         return self.vr.tok
 
     # ------------------------------------------------------------------ rendering
-    def render(self, messages, think: bool = False, reread: bool = False, reread_followup=False) -> Rendered:
+    def render(self, messages, think: bool = False, reread: bool = False, reread_followup=False,
+               reread_strip: Optional[int] = None) -> Rendered:
         """OpenAI chat messages -> Rendered (raises ValueError for requests the format cannot express).
         reread: a user message whose images come before its text has every image twice: read without the text where
         it stands, and once more, read with the text, after the text (the module docstring's re-read layout). Every
@@ -286,7 +301,9 @@ class ReaderRunner:
         when they do not all fit, the most recent images that fit are re-read, and when none fits the message is text,
         as without the option (a follow-up question itself never fails because of the limit; a later message with
         new images reaches it sooner). The images are not inspected again (one header read per URL and rendering);
-        the prefill runs the tower once per distinct image."""
+        the prefill runs the tower once per distinct image.
+        reread_strip: columns per vertical strip of the readings these two layouts add (the module docstring's strip
+        order; 0: row by row). None: the recipe's, what the reader was trained with. No other reading changes."""
         from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
 
         try:
@@ -295,6 +312,7 @@ class ReaderRunner:
             raise ValueError(f"reread_followup must be one of False, True, 'off', 'last', 'all', not "
                              f"{reread_followup!r}") from None
         vr, tok = self.vr, self.vr.tok
+        strip = vr.recipe.reread_strip if reread_strip is None else strip_setting(reread_strip)
         P = 0 if vr.reader.prefix is None else vr.reader.prefix.shape[0]
         # learned image boundary vectors: one key per delimiter, standing for as many positions as its tokens
         learned = vr.reader.boundary is not None
@@ -312,12 +330,14 @@ class ReaderRunner:
             texts = [t for kind, t in parts if kind == "text" and t.strip()]
             urls = [t for kind, t in parts if kind == "image"]
             text = clean_question("\n".join(texts))
+            again = False   # a follow-up re-read: this turn's images were read before
             if role == "user" and urls:
                 shown.append(urls)
             elif role == "user" and followup and text and shown:
                 # A follow-up question: the earlier images come with it, after its text (the parts only say where
                 # the text is: first, so the question-first layout below).
                 urls = self._followup_urls(shown, followup, len(out.images))
+                again = True
             if role == "system":
                 if i != 0:
                     raise ValueError("System messages are only supported at the start of the conversation")
@@ -343,8 +363,10 @@ class ReaderRunner:
                     keys += tok.encode("User:" if image_first else "User: " + text)
                     # One pass over the images per reading: as they came and, with reread, once more after the text
                     # of an image-first message, this time read with it.
-                    for blind in [image_first] + ([False] if reread and image_first and text else []):
+                    readings = [image_first] + ([False] if reread and image_first and text else [])
+                    for reading, blind in enumerate(readings):
                         seen = "" if blind else text
+                        W = strip if reading or again else 0
                         for url in urls:
                             if len(out.images) == self.max_images:
                                 raise ValueError(f"Use up to {self.max_images} images per conversation")
@@ -353,8 +375,8 @@ class ReaderRunner:
                             ref = seen_urls[url]
                             keys += opener
                             out.image_at[len(keys)] = len(out.images)
-                            out.images.append(ImageRef(url, ref.sha, seen, blind, ref.size))
-                            keys.append(("image", ref.sha, seen))
+                            out.images.append(ImageRef(url, ref.sha, seen, blind, ref.size, W))
+                            keys.append(("image", ref.sha, seen, W) if W else ("image", ref.sha, seen))
                             out.last_image_end = len(keys)
                             keys += closer
                             if learned:   # the closing vectors are inputs the runner places, not token ids
@@ -451,20 +473,21 @@ class ReaderRunner:
                         given = (job.pixels or {}).get(ref.sha)
                         pixels[ref.sha] = given if given is not None else self._load(ref.url)
             grids = self._tower(pixels)
-            # reader: every distinct (image, question seen, blind) once
+            # reader: every distinct (image, question seen, blind, strip width) once
             index = {}
             for refs in spans:
                 for ref in refs:
-                    index.setdefault((ref.sha, ref.question, ref.blind), len(index))
+                    index.setdefault((ref.sha, ref.question, ref.blind, ref.strip), len(index))
             keys = list(index)
-            Ks = [vr.inference_k(grids[sha].shape[0] * grids[sha].shape[1]) for sha, _, _ in keys]
-            reads = self._read([grids[sha] for sha, _, _ in keys], [q for _, q, _ in keys],
-                               [b for _, _, b in keys], Ks)
+            Ks = [vr.inference_k(grids[sha].shape[0] * grids[sha].shape[1]) for sha, *_ in keys]
+            strips = [W for *_, W in keys]
+            reads = self._read([grids[sha] for sha, *_ in keys], [q for _, q, _, _ in keys],
+                               [b for _, _, b, _ in keys], Ks, **({"strips": strips} if any(strips) else {}))
             # final RWKV pass of every request, batched over common-length segments
             items = []
             for job, refs in zip(jobs, spans):
                 stop = job.stop
-                got = [reads[index[(ref.sha, ref.question, ref.blind)]] for ref in refs]
+                got = [reads[index[(ref.sha, ref.question, ref.blind, ref.strip)]] for ref in refs]
                 embeds = [e for e, _ in got]
                 vecs = [[v[li] for _, v in got] for li in range(len(vr.reader.state_layers))]
                 for ref, e in zip(refs, embeds):
@@ -514,16 +537,19 @@ class ReaderRunner:
             j = cut[j]
         return groups[::-1]
 
-    def _read(self, grids, questions, blinds, Ks):
+    def _read(self, grids, questions, blinds, Ks, strips=None):
         """VisionReaderRWKV.read_images over several groups of similar length; returns per read (embeddings
-        [K (+K2), C], [state vectors [K (+K2), C] per state layer])."""
+        [K (+K2), C], [state vectors [K (+K2), C] per state layer]). strips: per read its strip width (0 / None: row
+        by row)."""
         tok = self.vr.tok
         lengths = [len(tok.encode("User: " + ("" if b else q))) + K for q, b, K in zip(questions, blinds, Ks)]
         out = [None] * len(Ks)
         for group in self._groups(lengths):
+            how = {"strips": [strips[i] for i in group]} if strips and any(strips[i] for i in group) else {}
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
                 embeds, vecs = self.vr.read_images([questions[i] for i in group], [grids[i] for i in group],
-                                                   [Ks[i] for i in group], blind=[blinds[i] for i in group])
+                                                   [Ks[i] for i in group], blind=[blinds[i] for i in group],
+                                                   **how)
             for j, i in enumerate(group):
                 out[i] = (embeds[j], [layer[j] for layer in vecs])
         return out
