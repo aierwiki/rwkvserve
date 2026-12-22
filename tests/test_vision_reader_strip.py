@@ -103,7 +103,7 @@ def test_trained_strips_are_the_served_ones(models, case, kind, W):   # noqa: F8
     n = len(sample["images"])
     assert [r.strip for r in prompt.images] == [0] * n + [W] * n
     state_s, seen = serving_prefill(runner, prompt)
-    x_s, mask_s, inject_s, _ = seen["out"]
+    x_s, mask_s, inject_s, *_ = seen["out"]
 
     with torch.no_grad():
         grids = train.tower(sample["images"])

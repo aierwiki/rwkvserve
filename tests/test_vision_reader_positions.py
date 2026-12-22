@@ -87,7 +87,7 @@ def test_header_prediction_is_what_the_reader_reads(rand, recipe, size):
 
     rendered = runner.render([ChatMessage(role="user", content=[text_part("What is it?"), image_part(
         data_url(*size, seed=20))])])
-    embeds, (x, mask, inject, spans) = prefill_recording(runner, rendered)
+    embeds, (x, mask, inject, spans, _) = prefill_recording(runner, rendered)
     (e,) = embeds
     assert (e.shape[0] - getattr(e, "k2", 0), getattr(e, "k2", 0)) == want
     # usage.prompt_tokens = the positions the model actually ran

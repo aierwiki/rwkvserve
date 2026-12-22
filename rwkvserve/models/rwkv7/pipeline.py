@@ -204,6 +204,8 @@ class PipelinePlan:
             return None
         dev = self.devices[stage]
         start, end = self.bounds[stage]
+        if hasattr(img, "mirror"):   # it knows its parts (rwkvtune's ImageContext)
+            return img.mirror(lambda t: t.to(dev, non_blocking=True), lambda m: self.stage_module(m, stage), range(start, end))
         out = copy.copy(img)
         state = out.__dict__
         for name, value in list(state.items()):

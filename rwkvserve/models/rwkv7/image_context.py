@@ -1,7 +1,7 @@
 """Extra computation at image positions of a frozen RWKV-7 (question-first vision readers).
 
 An ``ImageContext`` is passed along one forward pass. At text positions every value is computed exactly as
-without it (``torch.where`` keeps the original tensor there), so a text-only input, or any text token after an
+without it (only image positions' rows are changed), so a text-only input, or any text token after an
 image, runs the original weights and gives bit-identical outputs.
 
 What it can do at image positions:
@@ -14,49 +14,81 @@ What it can do at image positions:
 import torch
 
 
+def stretches(rows, at_least=32):
+    """[(start, stop)] of the stretches of neighbouring values in ``rows`` (ascending), or None when they are shorter than
+    ``at_least`` on average: slices of a tensor cost less than gathers and scatters only when they are long."""
+    r = rows.cpu()
+    first = torch.cat([r.new_zeros(1), ((r[1:] - r[:-1]) != 1).nonzero()[:, 0] + 1])
+    if r.shape[0] < at_least * first.shape[0]:
+        return None
+    last = torch.cat([first[1:], r.new_tensor([r.shape[0]])]) - 1
+    return list(zip(r[first].tolist(), (r[last] + 1).tolist()))
+
+
+def add_delta_(y, x, rows, runs, delta):
+    """y[rows] += delta(x[rows]) in place, x and y [B, T, channels] (contiguous), each row once; runs: ``stretches(rows)``."""
+    x, flat = x.flatten(0, 1), y.view(-1, y.shape[-1])
+    if runs is None:
+        flat.index_add_(0, rows, delta(x.index_select(0, rows)).to(y.dtype))
+    elif len(runs) == 1:
+        (a, b), = runs
+        flat[a:b].add_(delta(x[a:b]))
+    else:
+        d = delta(torch.cat([x[a:b] for a, b in runs]))
+        for (a, b), part in zip(runs, d.split([b - a for a, b in runs])):
+            flat[a:b].add_(part)
+    return y
+
+
 class ImageContext:
-    def __init__(self, mask=None, lora=None, inject=None, collect=False, mask_any=None, mask2=None, lora2=None):
+    def __init__(self, mask=None, lora=None, inject=None, collect=False, mask_any=None, mask2=None, lora2=None, runs=None,
+                 runs2=None):
         """mask: [B, T] bool, positions whose linear maps get the low-rank delta (ignored without ``lora``).
         lora: module with ``delta(name, layer, x)``, ``w0`` / ``a0`` of shape [n_layer, C] and ``scale``
             (``rwkvtune.vision.reader.ImageLoRA``).
         inject: {layer: [B, T, C]} residual additions (zero outside image positions).
         collect: keep every block's output in ``self.hidden``.
-        mask_any: whether ``mask`` has a True position, when the caller knows it (saves a device sync).
-        mask2, lora2: a second adapter at its own positions (the reader's second look), computed for those only."""
-        self.lora = lora
-        self.lora2, self.at = lora2, None   # at: (rows, positions) of the second adapter
-        if mask2 is not None and lora2 is not None:
-            at = mask2.nonzero(as_tuple=True)
-            self.at = at if at[0].shape[0] else None
-        if mask is None or lora is None:
-            self.mask = None
-        else:
-            self.mask = mask.unsqueeze(-1) if (bool(mask.any()) if mask_any is None else mask_any) else None
+        mask_any: False when the caller knows that ``mask`` has no True position (saves a device sync).
+        mask2, lora2: a second adapter at its own positions (the reader's second look).
+        runs, runs2: in place of a mask, for a caller that knows its True positions: their stretches [(start, stop)] as rows
+            of a [B * T, C] tensor. Nothing is read back from the device then."""
+        self.lora, self.lora2 = lora, lora2
+        self.rows, self.runs = (None, None) if mask_any is False else self._positions(mask, runs, lora)
+        self.rows2, self.runs2 = self._positions(mask2, runs2, lora2)
+        self.mask = None if self.rows is None else mask.unsqueeze(-1)
         self.inject = inject or {}
         self.hidden = [] if collect else None
 
-    def _mask_as(self, dtype):
-        """The mask as 0/1 in ``dtype``: where(mask, y + d, y) == addcmul(y, d, m) value for value (y + d*1 rounds once
-        like y + d; y + d*0 = y), one kernel instead of two (rwkvtune's ImageContext does the same, 12-17)."""
-        cache = self.__dict__.setdefault('_mask_cache', {})
-        m = cache.get(dtype)
-        if m is None:
-            m = cache[dtype] = self.mask.to(dtype)
-        return m
+    @staticmethod
+    def _positions(mask, runs, lora):
+        """An adapter's positions as (rows of [B * T, C], their stretches): one of the two may be None, both if it has none."""
+        if lora is None or (mask is None and not runs):
+            return None, None
+        if runs is not None:
+            return None, runs
+        rows = mask.flatten().nonzero()[:, 0]
+        return (rows, stretches(rows)) if rows.shape[0] else (None, None)
+
+    def _adapters(self):
+        return [(lora, rows, runs) for lora, rows, runs in ((self.lora, self.rows, self.runs), (self.lora2, self.rows2, self.runs2))
+                if rows is not None or runs is not None]
 
     def linear(self, name, layer, x, y):
-        if self.mask is not None:
-            y = torch.addcmul(y, self.lora.delta(name, layer, x).to(y.dtype), self._mask_as(y.dtype))
-        if self.at is not None:
-            y = y.index_put(self.at, self.lora2.delta(name, layer, x[self.at]).to(y.dtype), accumulate=True)
+        """Adds the adapters' deltas to y (contiguous, changed in place), a linear map's output for x. They are computed for
+        their positions only, like rwkvtune's ImageContext: products of the same shapes, so both give the same bits."""
+        for lora, rows, runs in self._adapters():
+            add_delta_(y, x, rows, runs, lambda rows_of_x: lora.delta(name, layer, rows_of_x))
         return y
 
     def offset(self, name, layer, pre):
-        if self.mask is not None:
-            pre = torch.addcmul(pre, self.lora.scale * getattr(self.lora, name)[layer].to(pre.dtype), self._mask_as(pre.dtype))
-        if self.at is not None:
-            d = self.lora2.scale * getattr(self.lora2, name)[layer].to(pre.dtype)
-            pre = pre.index_put(self.at, d.expand(self.at[0].shape[0], -1), accumulate=True)
+        """Adds the adapters' per-channel offsets to pre (contiguous, changed in place) at their positions."""
+        flat = pre.view(-1, pre.shape[-1])
+        for lora, rows, runs in self._adapters():
+            d = lora.scale * getattr(lora, name)[layer].to(pre.dtype)
+            if runs is None:
+                flat.index_add_(0, rows, d.expand(rows.shape[0], -1))
+            for a, b in runs or ():
+                flat[a:b].add_(d)
         return pre
 
     def entry(self, layer, x):

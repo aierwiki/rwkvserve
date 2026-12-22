@@ -261,17 +261,58 @@ def test_image_contexts_are_mirrored_per_stage(ref, pp, which):
         assert not torch.equal(ref.forward_from_embeddings_with_state(x, None, no_lora, logits_to_keep=1)[0], la)
 
 
+def held_tensors(value, path="", seen=None):
+    """(path, tensor) of every tensor an object holds, through attributes, dicts, lists and tuples; not into modules
+    (what a stage's stand-in of a module keeps besides its own copies is the module itself)."""
+    seen = set() if seen is None else seen
+    if torch.is_tensor(value):
+        yield path, value
+    elif id(value) not in seen and not isinstance(value, torch.nn.Module):
+        seen.add(id(value))
+        items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) \
+            else vars(value).items() if hasattr(value, "__dict__") else \
+            [(n, getattr(value, n)) for n in getattr(type(value), "__slots__", ())]
+        for k, v in items:
+            yield from held_tensors(v, f"{path}.{k}", seen)
+
+
+@pytest.mark.parametrize("which", ["rwkvserve", "rwkvtune"])
+def test_a_later_stage_gets_every_tensor_of_the_context_on_its_device(text_dir, which):
+    """Masks, positions, caches, injections and both adapters: nothing a later stage computes with stays behind on the
+    first device (with all stages on one CPU, a forward would not notice)."""
+    if which == "rwkvserve":
+        cls = ImageContext
+    else:
+        from rwkvtune.models.rwkv7.image_context import ImageContext as cls
+    plan = load(text_dir, ["cpu", "meta"], [2, 2]).pipeline
+    mask = torch.zeros(2, 6, dtype=torch.bool)
+    mask[0, 1:4] = mask[1, 2:3] = True
+    one, lora = lora_context(cls, L, mask, (0, 3), collect=True)
+    ctx = cls(mask=mask, lora=lora, inject=one.inject, collect=True, mask2=~mask, lora2=lora_context(cls, L, mask, (0,), seed=6)[1])
+    x = torch.randn(2, 6, C)
+    ctx.offset("w0", 1, ctx.linear("k", 1, x, x))   # fills the caches on the first device
+    stage = plan.stage_context(ctx, 1)
+    held = dict(held_tensors(stage))
+    assert len(held) > 20 and {t.device.type for t in held.values()} == {"meta"}, \
+        [k for k, t in held.items() if t.device.type != "meta"]
+    with torch.no_grad():
+        ctx.linear("r", 0, x, x.clone())   # a pass starts with the first stage's layers
+        x = x.to("meta")
+        for name in ("r", "k", "v", "o"):
+            assert stage.linear(name, 3, x, x).shape == x.shape
+    assert stage.offset("w0", 3, stage.offset("a0", 3, stage.entry(3, x))).device.type == "meta"
+    assert stage.hidden is ctx.hidden and list(stage.inject) == [3]
+
+
 def test_stage_context_copies_only_its_layers_and_caches_the_lora(text_dir):
     model = load(text_dir, ["cpu", "meta"], [2, 2])
     plan = model.pipeline
     mask = torch.zeros(1, 6, dtype=torch.bool)
     mask[0, 1:4] = True
     ctx, lora = lora_context(ImageContext, L, mask, (0, 3))
-    ctx._mask_as(torch.float32)   # a per-dtype cache made on the first device
     stage = plan.stage_context(ctx, 1)
     assert stage is not ctx and ctx.mask.device.type == "cpu" and stage.mask.device.type == "meta"
     assert list(stage.inject) == [3] and stage.inject[3].device.type == "meta" and list(ctx.inject) == [0, 3]
-    assert all(v.device.type == "meta" for v in stage._mask_cache.values())
     proxy = stage.lora
     assert proxy.A_r[2].device.type == "meta" and proxy.w0[3].shape == (C,) and proxy.scale == 1.0
     with pytest.raises(IndexError, match="not in this pipeline stage"):

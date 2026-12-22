@@ -56,7 +56,7 @@ def test_served_inputs_and_state_are_the_training_ones(models, case):
     assert rendered.keys == plain.render(msgs).keys
     n = len(rendered.images)
     state_s, seen = serving_prefill(runner, rendered)
-    x_s, mask_s, _, spans_s = seen["out"]
+    x_s, mask_s, _, spans_s, second_s = seen["out"]
     sample = training_sample(content, fmt)
     item = {"question": sample["question"], "has_image": True, "n_images": n, "fmt": fmt,
             "target": train.tok.encode(train.recipe.answer_prefix)}
@@ -65,6 +65,8 @@ def test_served_inputs_and_state_are_the_training_ones(models, case):
     first, second = runner._split_mask(mask_s)
     assert torch.equal(ctx_t.mask[0, :, 0], first[0])
     assert ctx_t.at[1].tolist() == second[0].nonzero()[:, 0].tolist() and second.any()
+    for spans, look in (spans_s, first), (second_s, second):   # what the final pass goes by
+        assert [p for start, n_look in spans for p in range(start, start + n_look)] == look[0].nonzero()[:, 0].tolist()
 
     with torch.no_grad():   # the state rwkvtune's own model reaches from its own reads
         embeds_t, vecs_t = train.read_samples([sample], train.tower(sample["images"]), train=False)

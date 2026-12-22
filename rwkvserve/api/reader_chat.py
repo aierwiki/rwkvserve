@@ -20,8 +20,8 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
   message that had images ("last"), every distinct earlier image ("all"), or none ("off": the turn is plain text).
   This is the agent case: a screenshot shared as context, the question a few turns later. The reader has only seen
   the image with the first turn's text (or blind); re-reading it with the actual question recovers what a
-  question-first turn gets. Measured 2026-12-21 (checkpoint r49 s73000, turn 1 "describe the image", turn 2 the
-  benchmark question), MMBench / MMStar / RealWorldQA / ChartQA: 66.5 / 38 / 45.5 / 57.5 without it, 71.0 / 40.0 /
+  question-first turn gets. Measured with a 1.5B reader (turn 1 "describe the image", turn 2 the benchmark
+  question), MMBench / MMStar / RealWorldQA / ChartQA: 66.5 / 38 / 45.5 / 57.5 without it, 71.0 / 40.0 /
   47.5 / 69.5 with it, against 70.5 / 38 / 47.5 / 69.0 with the question in the first turn: the whole follow-up loss
   is recovered, untrained. Cost, per follow-up turn: one more reader pass per re-read image and its positions in
   the sequence again (first + second look: ~1.9k positions for a 1344x1344 image); the turn's prefill runs the
@@ -29,10 +29,10 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
 - same-message re-read, ON by default: a user message whose images come before its text reads them blind, then the
   text, then the same images again, this time with the text (the image twice in the sequence, the reader twice).
   Untrained it was mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2); trained with it (rwkvtune
-  --reread-frac 0.5, r50), measured 2026-12-21 on 12 benchmarks x 500 questions, the image first: s75000 62.93 read
-  once -> 65.17 re-read (question-first 65.77), UI group 52.2 -> 63.7, DocVQA 58.1 -> 72.1, CountBench 64.6 -> 64.2,
-  MMBench 69.8 -> 69.8 (no loss); s74000 62.65 -> 65.07, with thinking on (4 x 100) 64.05 -> 67.65 (question-first
-  68.47). Cost: one more reader pass per image of an image-first message and the image's positions in the sequence
+  --reread-frac 0.5), measured on 12 benchmarks x 500 questions, the image first: 62.93 read once -> 65.17 re-read
+  (question-first 65.77), user interfaces 52.2 -> 63.7, DocVQA 58.1 -> 72.1, CountBench 64.6 -> 64.2, MMBench 69.8 ->
+  69.8 (no loss); with thinking on (4 x 100) 64.05 -> 67.65 (question-first 68.47).
+  Cost: one more reader pass per image of an image-first message and the image's positions in the sequence
   again (~1.9k for a 1344x1344 image). "reread": false (``--no-reader-reread``, YAML reader_reread: false) reads the
   images once, as before.
 Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup (YAML keys of the

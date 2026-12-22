@@ -114,7 +114,7 @@ def test_server_rendering_is_the_training_sequence(pair, case):
     assert all(ref.question == ("" if fmt == "image_first" else sample["question"]) for ref in rendered.images)
 
     state_s, seen = serving_prefill(runner, rendered)
-    x_s, mask_s, inject_s, spans_s = seen["out"]
+    x_s, mask_s, inject_s, spans_s, _ = seen["out"]
     embeds_s, vecs_s = seen["embeds"], seen["vecs"]
 
     # training: read every image (inference K, as served), assemble the prompt up to the forced ">"

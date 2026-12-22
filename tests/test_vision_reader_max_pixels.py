@@ -118,7 +118,7 @@ def test_a_large_page_is_read_at_the_recipes_budget(rand, name):
     assert want[0] == {"default": 1692, "1792 x 1792": 3087}[name] and want[0] <= vr.largest_image_features
     assert runner.image_positions(PAGE) == want
     rendered = runner.render([ChatMessage(role="user", content=[text_part("What is the total?"), image_part(page_url())])])
-    embeds, (x, mask, inject, spans) = prefill_recording(runner, rendered)
+    embeds, (x, mask, inject, spans, _) = prefill_recording(runner, rendered)
     (e,) = embeds
     assert (e.shape[0] - e.k2, e.k2) == want                 # what the reader read = the header's prediction
     assert rendered.positions == x.shape[1]                  # usage.prompt_tokens = the positions the model ran

@@ -228,7 +228,7 @@ def test_prefill_is_the_two_layouts_in_a_row(readers, images, kind, think):
     state2, s2 = serving_prefill(runner, second)
     c, h = positions(runner, first, cut), positions(runner, second, head)
     (x, mask, inject, spans), (x1, mask1, inject1, spans1), (x2, mask2, inject2, spans2) = (
-        seen["out"], s1["out"], s2["out"])
+        out["out"][:4] for out in (seen, s1, s2))
     assert x.shape[1] == both.positions == c + x2.shape[1] - h
     joined = torch.cat([x1[:, :c], x2[:, h:]], 1)
     torch.testing.assert_close(x, joined, rtol=1e-4, atol=1e-5)

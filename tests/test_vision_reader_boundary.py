@@ -119,7 +119,7 @@ def test_served_inputs_and_state_are_the_training_ones(models, case):
 
     # 2. the inputs of the served prefill = rwkvtune's assemble of the training sample (with the server's reads)
     state_s, seen = serving_prefill(runner, rendered)
-    x_s, mask_s, inject_s, spans_s = seen["out"]
+    x_s, mask_s, inject_s, spans_s, _ = seen["out"]
     sample = training_sample(content, fmt)
     item = {"question": sample["question"], "has_image": True, "n_images": n, "fmt": fmt,
             "target": train.tok.encode(train.recipe.answer_prefix)}

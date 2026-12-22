@@ -87,7 +87,7 @@ def test_trained_rereading_is_the_served_one(models, case, kind, think, question
     assert [(ref.question, ref.blind) for ref in rendered.images] == readings
 
     state_s, seen = serving_prefill(runner, rendered)
-    x_s, mask_s, inject_s, spans_s = seen["out"]
+    x_s, mask_s, inject_s, spans_s, _ = seen["out"]
     embeds_s, vecs_s = seen["embeds"], seen["vecs"]
 
     # training: every image read twice (blind, then with the question) with its inference K, the prompt up to ">"
