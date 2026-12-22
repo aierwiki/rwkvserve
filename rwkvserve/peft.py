@@ -115,12 +115,9 @@ def _load_weights(weights_path: Path) -> Dict[str, torch.Tensor]:
     return state
 
 
-def _is_target_module(name: str, targets: List[str]) -> bool:
-    """Check if a module name matches any of the target patterns."""
-    for target in targets:
-        if target in name:
-            return True
-    return False
+def _listed(names, most=20):
+    names = list(names)
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
 
 
 def load_and_merge_lora(
@@ -133,6 +130,14 @@ def load_and_merge_lora(
     This is the recommended approach for inference serving: merging LoRA
     weights eliminates runtime overhead (no extra matmuls). The merged
     model behaves identically to a fully fine-tuned checkpoint.
+
+    Every tensor of the adapter has to be used, or nothing is merged and a ValueError names those that cannot be: a
+    LoRA matrix whose layer the model does not have or whose shape does not fit it, one without its partner, another
+    tensor that is not the model's. (They used to be passed over: an adapter whose names did not fit merged nothing,
+    and the model that was served was the base model.) The names are those rwkvtune writes: ``<layer>.lora_A`` and
+    ``<layer>.lora_B``, and the tensors that were trained along with the LoRA (``modules_to_save``) by their names in
+    the base model. LoRA matrices as HuggingFace PEFT names them (``base_model.model.<layer>.lora_A.weight``) are read
+    as well. Where the LoRA goes is read off the file, not off ``target_modules`` in its settings.
 
     Args:
         model: Base model (nn.Module) with weights already loaded.
@@ -152,62 +157,50 @@ def load_and_merge_lora(
     print(f"  LoRA config: r={config.r}, alpha={config.lora_alpha}, "
           f"scaling={scaling:.4f}, targets={config.target_modules}")
 
-    target_modules = config.target_modules or []
+    # The LoRA matrices by layer, and the tensors that replace the model's (LayerNorms and whatever else was trained)
+    pairs: Dict[str, Dict[str, Tuple[str, torch.Tensor]]] = {}
+    saved: Dict[str, Tuple[str, torch.Tensor]] = {}
+    for key, tensor in lora_state.items():
+        name = key[len("base_model.model."):] if key.startswith("base_model.model.") else key
+        name = name[:-len(".weight")] if name.endswith((".lora_A.weight", ".lora_B.weight")) else name
+        if name.endswith((".lora_A", ".lora_B")):
+            pairs.setdefault(name[:-len(".lora_A")], {})[name[-1]] = (key, tensor)
+        else:
+            saved[name] = (key, tensor)
 
-    # Build a map: module_name -> nn.Linear for fast lookup
-    linear_modules: Dict[str, nn.Linear] = {}
-    for name, module in model.named_modules():
-        if isinstance(module, nn.Linear) and _is_target_module(name, target_modules):
-            linear_modules[name] = module
+    modules, own = dict(model.named_modules()), model.state_dict()
+    stray = [key for name, (key, tensor) in saved.items() if name not in own or own[name].shape != tensor.shape]
+    for layer, pair in pairs.items():
+        linear = modules.get(layer)
+        fits = (isinstance(linear, nn.Linear) and len(pair) == 2
+                and pair["B"][1].shape == (linear.out_features, pair["A"][1].shape[0])
+                and pair["A"][1].shape[1:] == (linear.in_features,))
+        if not fits:
+            stray += [key for key, _ in pair.values()]
+    if stray:
+        raise ValueError(f"The adapter {adapter_path} does not fit this model. {len(stray)} of its {len(lora_state)} "
+                         f"tensors are not the model's, have another shape, or are a LoRA matrix without its partner: "
+                         f"{_listed(stray)}")
+    ranks = {pair["A"][1].shape[0] for pair in pairs.values()}
+    if ranks - {config.r}:
+        raise ValueError(f"The adapter {adapter_path} has LoRA matrices of rank {sorted(ranks)}, its settings say "
+                         f"r={config.r}: the scaling of what was trained cannot be told")
 
-    merged_count = 0
-    saved_count = 0
-
-    # Strategy 1: key format "module_name.lora_A" / "module_name.lora_B"
-    # (produced by rwkvtune PEFT save)
-    lora_a_keys = {k for k in lora_state if k.endswith(".lora_A")}
-    lora_b_keys = {k for k in lora_state if k.endswith(".lora_B")}
-
-    paired_modules = set()
-    for a_key in lora_a_keys:
-        module_name = a_key[: -len(".lora_A")]
-        b_key = f"{module_name}.lora_B"
-        if b_key not in lora_b_keys:
-            continue
-        paired_modules.add(module_name)
-
-        if module_name in linear_modules:
-            linear = linear_modules[module_name]
-            lora_a = lora_state[a_key].to(dtype=linear.weight.dtype, device=linear.weight.device)
-            lora_b = lora_state[b_key].to(dtype=linear.weight.dtype, device=linear.weight.device)
+    with torch.no_grad():
+        for layer, pair in pairs.items():
+            weight = modules[layer].weight
+            lora_a, lora_b = (pair[part][1].to(dtype=weight.dtype, device=weight.device) for part in "AB")
             # delta_W = B @ A * scaling  (out_features x in_features)
-            with torch.no_grad():
-                linear.weight.data += (lora_b @ lora_a) * scaling
-            merged_count += 1
+            weight.data += (lora_b @ lora_a) * scaling
+    if saved:
+        # not the model's own load_state_dict, which reads how a whole model is stored off the names it is given
+        nn.Module.load_state_dict(model, {name: tensor for name, (_, tensor) in saved.items()}, strict=False)
+    elif config.modules_to_save:
+        print(f"  The adapter holds LoRA matrices only. One written by rwkvtune before 2026-12-23 lacks what was "
+              f"trained along with them (modules_to_save={config.modules_to_save}): the model served is then not "
+              f"quite the model that was trained")
 
-    # Strategy 2: keys that don't match lora_A/lora_B pattern
-    # These are "modules_to_save" — full parameter overrides (e.g. LayerNorm, time-mix)
-    used_keys = set()
-    for a_key in lora_a_keys:
-        used_keys.add(a_key)
-    for b_key in lora_b_keys:
-        used_keys.add(b_key)
-
-    remaining_keys = set(lora_state.keys()) - used_keys
-    if remaining_keys:
-        model_state = model.state_dict()
-        updates = {}
-        for key in remaining_keys:
-            if key in model_state:
-                updates[key] = lora_state[key].to(
-                    dtype=model_state[key].dtype,
-                    device=model_state[key].device,
-                )
-                saved_count += 1
-        if updates:
-            model.load_state_dict(updates, strict=False)
-
-    print(f"  Merged {merged_count} LoRA modules, "
-          f"overrode {saved_count} saved modules")
+    print(f"  Merged {len(pairs)} LoRA modules, "
+          f"overrode {len(saved)} saved modules")
 
     return model, config

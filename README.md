@@ -128,6 +128,8 @@ rwkvserve \
 
 LoRA weights are merged into the base model at startup — zero runtime overhead. API requests select the adapter by its name via the `model` field (e.g., `"my-lora"`).
 
+Every tensor of the adapter has to fit the base model. One that does not (another name or shape, a LoRA matrix without its partner, a rank other than the one in its settings) is an error that names it, and nothing is merged.
+
 ### 3. Enable Reasoning Mode
 
 ```bash
