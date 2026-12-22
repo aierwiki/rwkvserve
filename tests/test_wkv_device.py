@@ -80,3 +80,11 @@ def test_a_model_on_a_gpu_in_a_process_set_up_for_the_cpu(monkeypatch):
     monkeypatch.setattr(wkv_loader, 'load_cpu_operator', portable)
     with torch.no_grad():
         model(ids)
+
+
+def test_the_infinite_context_kernel_is_built_for_the_cards_that_are_there(monkeypatch):
+    """Its flags named the architectures to build for, compute_70 first, which CUDA 13 no longer has."""
+    for hip in (False, True):
+        monkeypatch.setattr(wkv_loader, '_is_hip', lambda: hip)
+        flags = wkv_loader._infctx_cuda_cflags()
+        assert flags and not any('arch' in flag or 'sm_' in flag for flag in flags)   # 'arch' stops PyTorch's own choice
