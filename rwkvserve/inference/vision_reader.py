@@ -386,7 +386,7 @@ class ReaderRunner:
                 last = i == len(turns) - 1
                 keys += (tok.encode(ASSISTANT_THINK) if last and think else list(vr.ids_asst)) + forced
         out.positions = sum(map(_key_positions, keys))
-        out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
+        out.positions += sum(sum(self.positions_of(ref)) for ref in out.images)
         return out
 
     def _followup_urls(self, shown: List[List[str]], mode: str, used: int) -> List[str]:
@@ -411,13 +411,18 @@ class ReaderRunner:
             raise ValueError("Invalid inline image") from error
         return ImageRef(url, hashlib.sha256(payload).hexdigest(), "", False, size)
 
-    def image_positions(self, size) -> Tuple[int, int]:
+    def image_positions(self, size, blind: bool = False) -> Tuple[int, int]:
         """(first look, second look) embeddings the reader returns for an image of this (width, height) at
         inference: the tower grid from the header (``Tower.grid_size``: the processor's resize rule), the counts from
         ``VisionReaderRWKV.image_tokens`` (the reader's pooling rule for the K ``prefill_batch`` asks). Not K and K2
-        themselves: the reader pools to about K cells (K2 144 of a 13 x 16 grid gives 143)."""
+        themselves: the reader pools to about K cells (K2 144 of a 13 x 16 grid gives 143). A recipe with ``recall`` has
+        the recalled cells in the first count, in a reading that is not blind."""
         h, w = self.vr.tower.grid_size(SimpleNamespace(width=size[0], height=size[1]))
-        return self.vr.image_tokens(h, w)
+        return self.vr.image_tokens(h, w, blind=True) if blind and getattr(self.vr.recipe, "recall", 0) else self.vr.image_tokens(h, w)
+
+    def positions_of(self, ref: ImageRef) -> Tuple[int, int]:
+        """``image_positions`` of a rendered image as it is read there."""
+        return self.image_positions(ref.size, ref.blind) if ref.blind else self.image_positions(ref.size)
 
     # ------------------------------------------------------------------ prefill
     @staticmethod
@@ -492,7 +497,7 @@ class ReaderRunner:
                 vecs = [[v[li] for _, v in got] for li in range(len(vr.reader.state_layers))]
                 for ref, e in zip(refs, embeds):
                     k2 = getattr(e, "k2", 0)
-                    read, predicted = (e.shape[0] - k2, k2), self.image_positions(ref.size)
+                    read, predicted = (e.shape[0] - k2, k2), self.positions_of(ref)
                     if read != predicted:
                         warnings.warn(f"The reader returned {read} (first look, second look) embeddings for a "
                                       f"{ref.size[0]}x{ref.size[1]} image, the header predicted {predicted}",
@@ -728,7 +733,7 @@ class ReaderRunner:
         positions = sum(map(_key_positions, keys))
         for ref in self._span_refs(job.rendered, job.start):
             images += 1
-            positions += sum(self.image_positions(ref.size))
+            positions += sum(self.positions_of(ref))
         return images, positions
 
     async def prefill_async(self, rendered: Rendered, start: int = 0, state=None, pixels=None, end=None):
