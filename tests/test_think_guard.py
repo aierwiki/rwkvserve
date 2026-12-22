@@ -79,6 +79,8 @@ def test_endings():
     whole = {"", "\n\n", "\n\n\n", "x\n\n"}
     assert names(b"a") == names(b"") == whole and names(b"a\n") == whole | {"\n"}
     assert t.close == TAG and t.endings(b"b", "cpu") is t.endings(b"a", "cpu")
+    bare = {TOK.pieces[i] for i in t.endings(b"a", "cpu", bare=True).tolist()}
+    assert bare == {"", "\n\n", "\n\n\n"}        # "x\n\n" says something before it ends the turn
     t = tokens(stop=["#END", ""], ids=[0, None])   # a stop string over two tokens; None: a tokenizer without eos
     names = lambda tail: {TOK.pieces[i] for i in t.endings(tail, "cpu").tolist()}   # noqa: E731
     assert names(b"a") == {""} and names(b"a#") == {"", "END", "END."}
@@ -90,7 +92,7 @@ def test_a_reply_that_closes_its_block_is_unchanged():
     assert decode(script(*ids), guard) == decode(script(*ids)) == ids
     assert guard.closed_by == "model" and guard.thinking_tokens == 3
     row = torch.rand(len(TOK.pieces))
-    assert guard.mask_logits(row) is row   # nothing is touched after the tag
+    assert guard.mask_logits(row) is row   # nothing is touched once the answer has begun
 
 
 @pytest.mark.parametrize("ending", [NN, 0, TOK.pieces.index("x\n\n")])
@@ -104,6 +106,38 @@ def test_an_ending_inside_the_block_becomes_the_tag(ending):
 def test_an_ending_over_two_tokens():
     guard = ThinkGuard(tokens())
     assert decode(script(A, NL, NL, B, B, B, 0), guard) == [A, NL, *TAG, B, 0]
+
+
+def test_the_answer_is_never_empty():
+    """A model that has said it all in the block and would stop right after the tag goes on with its next best token;
+    white space is no answer, whoever closed the block. After the first word the turn ends when the model ends it."""
+    def says(rest):   # after the tag: rest, each step's first choice; B is always the second one
+        def logits_of(out):
+            row = torch.zeros(len(TOK.pieces))
+            row[B] = 1.0
+            k = next((k + 3 for k in range(len(out)) if out[k:k + 3] == TAG), None)
+            row[NN if k is None and len(out) == 1 else A if k is None else rest[min(len(out) - k, len(rest) - 1)]] = 5.0
+            return row
+        return logits_of
+    for rest, want in (([NN], [B, NN]), ([0], [B, 0]), ([NL, NN, NN], [NL, B, NN]), ([NL, NL, 0], [NL, B, 0]),
+                       ([A, NN], [A, NN])):
+        guard = ThinkGuard(tokens())
+        assert decode(says(rest), guard) == [A, *TAG, *want] and guard.closed_by == "guard", rest
+    guard = ThinkGuard(tokens())
+    assert decode(script(A, *TAG, NN, NN), guard)[:4] == [A, *TAG] and guard.closed_by == "model" and guard.answered
+
+
+def test_the_beginning_of_a_stop_string_is_no_answer():
+    guard = ThinkGuard(tokens(stop=["#END"]))
+    HASH, END = TOK.pieces.index("#"), TOK.pieces.index("END")
+    for token in (A, *TAG, HASH):
+        guard.mask_logits(torch.zeros(len(TOK.pieces)))
+        guard.update(token)
+    assert guard.closed_by == "model" and not guard.answered
+    row = guard.mask_logits(torch.zeros(len(TOK.pieces)))
+    assert row[END] == float("-inf") and row[0] == float("-inf") and row[A] == 0
+    guard.update(A)                            # "#a": now it is one
+    assert guard.answered
 
 
 def test_unguarded_up_to_the_ending_on_random_models():
@@ -124,12 +158,17 @@ def test_unguarded_up_to_the_ending_on_random_models():
         got = decode(logits_of, guard)
         text = TOK.text(plain)
         if "</think>" in text:
-            assert got == plain and guard.closed_by == "model"
+            assert guard.closed_by == "model"
+            if text.split("</think>", 1)[1].strip():
+                assert got == plain
+            else:                # it would have ended without an answer: the same up to that ending
+                assert got[:len(plain) - 1] == plain[:-1] and TOK.text(got).split("</think>", 1)[1].strip()
+                closed["empty"] = closed.get("empty", 0) + 1
         elif text.endswith("\n\n") or "\n\n" in text or plain[-1] == 0:
             k = len(plain) - 1
             assert got[:k] == plain[:k] and got[k:k + 3] == TAG and guard.closed_by == "guard"
         closed[guard.closed_by or "guard"] += 1
-    assert min(closed.values()) > 20
+    assert min(closed.values()) > 5
 
 
 def test_budget():

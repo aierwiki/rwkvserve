@@ -138,7 +138,7 @@ rwkvserve \
 
 When enabled, `<think>...</think>` content in model output is automatically extracted into the `reasoning_content` field, consistent with vLLM's reasoning output.
 
-A reply whose prompt opens the think block always gets an answer: a model that is about to end its turn inside the block gets the closing tag instead and goes on with its answer (replies that close the block themselves are unchanged). `"thinking_budget": N` in the request body (or `extra_body`) also closes the block after N tokens of thinking, `0` at once.
+A reply whose prompt opens the think block always gets an answer: a model that is about to end its turn inside the block gets the closing tag instead, and the turn does not end before the answer has begun (replies that close the block themselves and then say something are unchanged). `"thinking_budget": N` in the request body (or `extra_body`) also closes the block after N tokens of thinking, `0` at once.
 
 ### 4. Call with OpenAI SDK
 
