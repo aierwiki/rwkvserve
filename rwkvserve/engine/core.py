@@ -319,14 +319,31 @@ class RWKVEngine:
     def _sample_and_emit_batch(self, seqs: List[SequenceState], logits: torch.Tensor) -> None:
         """Sample the next token of every sequence from its row of ``logits`` [n, V] (fp32; one
         device->host transfer for all of them), then update and emit each one."""
-        for i, seq in enumerate(seqs):
-            if seq.enforcer is not None and not seq.enforcer_finished:
-                try:
-                    logits[i] = seq.enforcer.mask_logits(logits[i])
-                except Exception as e:
-                    print(f"Enforcer mask_logits failed: {e}")
+        self._mask_logits(seqs, logits)
         for seq, token_id in zip(seqs, self.scheduler_core._sample(seqs, logits)):
             self._emit(seq, token_id)
+
+    @staticmethod
+    def _mask_logits(seqs: List[SequenceState], logits: torch.Tensor) -> None:
+        """Every sequence's enforcer masks its row of ``logits``, in place. A class of enforcers may offer ``mask_rows``
+        (enforcers, logits, their rows) to do all of its rows in one call; it must do what ``mask_logits`` does."""
+        by_class: Dict[type, List[int]] = {}
+        for i, seq in enumerate(seqs):
+            if seq.enforcer is not None and not seq.enforcer_finished:
+                by_class.setdefault(type(seq.enforcer), []).append(i)
+        for cls, rows in by_class.items():
+            mask_rows = getattr(cls, "mask_rows", None)
+            if mask_rows is not None:
+                try:
+                    mask_rows([seqs[i].enforcer for i in rows], logits, rows)
+                except Exception as e:
+                    print(f"Enforcer mask_rows failed: {e}")
+                continue
+            for i in rows:
+                try:
+                    logits[i] = seqs[i].enforcer.mask_logits(logits[i])
+                except Exception as e:
+                    print(f"Enforcer mask_logits failed: {e}")
 
     def _emit(self, seq: SequenceState, token_id: int) -> None:
         """Record the sampled token of ``seq``, update stop/length state and push its delta."""

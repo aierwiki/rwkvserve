@@ -3,6 +3,7 @@
 - ThinkTokens: the ids that end a turn, for single-token and multi-token stop strings, a token table of any size;
 - ThinkGuard on made-up logits: a greedy reply is the unguarded one up to its ending, and to its end when it closes its
   block itself; an ending inside the block becomes the tag, then the answer; the budget; a tag the model has begun;
+- mask_rows: a batch of replies is masked as its rows are one by one, with the device operations of one;
 - the chat service: any service whose prompt opens the block gets a guard per sequence, others none; the request field.
 The API end to end, streaming included: tests/test_vision_reader_serving.py (thinking mode).
 
@@ -184,6 +185,55 @@ def test_budget():
     assert decode(script(A, *TAG, B, 0), guard) == [A, *TAG, B, 0] and guard.closed_by == "model"
 
 
+@pytest.mark.parametrize("stops", [("\n\n",), ("\n\n", "#END")])
+def test_a_batch_is_masked_as_its_rows_are(stops):
+    """mask_rows against mask_logits on random replies in one batch: thinking, with a stop string or the tag begun, out
+    of budget, in the tag, closed, answered, and rows without a guard; same logits bit for bit, same guards after."""
+    t, plain_rows, seen = tokens(stops), 0, set()
+    for seed in range(60):
+        rng, g = random.Random(seed), torch.Generator().manual_seed(seed)
+        n = rng.randint(1, 9)
+        budgets = [rng.choice([None, None, 0, 3]) for _ in range(n)]
+        rows = sorted(rng.sample(range(n), rng.choice([n, rng.randint(1, n)])))
+        one, many = ([ThinkGuard(t, b) for b in budgets] for _ in range(2))
+        for step in range(12):
+            logits = torch.randn(n, len(TOK.pieces), generator=g)
+            logits[:, TAG] += rng.choice([0.0, 2.0])
+            want, got = logits.clone(), logits.clone()
+            for i in rows:
+                want[i] = one[i].mask_logits(want[i])
+            ThinkGuard.mask_rows([many[i] for i in rows], got, rows)
+            assert torch.equal(got, want)
+            plain_rows += n - len(rows)
+            for i in rows:
+                token = int(want[i].argmax())
+                one[i].update(token), many[i].update(token)
+                assert (one[i].closed_by, one[i].answered, one[i]._forced, one[i]._tail, one[i].thinking_tokens) == \
+                       (many[i].closed_by, many[i].answered, many[i]._forced, many[i]._tail, many[i].thinking_tokens)
+                seen.add((one[i].closed_by, one[i].answered))
+    assert plain_rows and seen >= {(None, False), ("model", True), ("guard", True), ("budget", True), ("guard", False)}
+
+
+def test_a_batch_of_thinking_replies_costs_what_one_does():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Count(TorchDispatchMode):
+        n = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            Count.n += 1
+            return func(*args, **(kwargs or {}))
+    t, cost = tokens(), []
+    for n in (1, 32):
+        guards, logits = [ThinkGuard(t) for _ in range(n)], torch.rand(n, len(TOK.pieces))
+        ThinkGuard.mask_rows(guards, logits.clone(), range(n))   # the ids are made once
+        Count.n = 0
+        with Count():
+            ThinkGuard.mask_rows(guards, logits, list(range(n)))
+        cost.append(Count.n)
+    assert cost[0] == cost[1] < 12
+
+
 def test_a_slash_of_its_own_is_not_forced_on():
     """"</" in the thinking (HTML, say) that the model chose itself is followed by what the model says."""
     guard = ThinkGuard(tokens())
@@ -202,6 +252,27 @@ def test_sampling_can_never_end_inside_the_block():
             guard.update(token)
             out.append(token)
         assert "\n\n" not in TOK.text(out) and 0 not in out and TOK.text(out).endswith("</think>")
+
+
+def test_the_engine_masks_by_class():
+    """Enforcers with mask_rows get all of their rows in one call, others one row at a time; finished ones none."""
+    from rwkvserve.engine.core import RWKVEngine
+
+    class Row:
+        def mask_logits(self, logits):
+            return logits + 1
+
+    class Rows:
+        calls = []
+
+        @staticmethod
+        def mask_rows(enforcers, logits, rows):
+            Rows.calls.append((len(enforcers), list(rows)))
+            logits[rows] -= 1
+    seq = lambda e, done=False: SimpleNamespace(enforcer=e, enforcer_finished=done)   # noqa: E731
+    logits = torch.zeros(6, 3)
+    RWKVEngine._mask_logits([seq(Rows()), seq(None), seq(Row()), seq(Rows()), seq(Rows(), True), seq(Row())], logits)
+    assert logits[:, 0].tolist() == [-1, 0, 1, -1, 0, 1] and Rows.calls == [(2, [0, 3])]
 
 
 class Service(AsyncChatCompletionService):

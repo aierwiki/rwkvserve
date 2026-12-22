@@ -64,7 +64,8 @@ class ThinkTokens:
 
 
 class ThinkGuard:
-    """One reply's guard, in the engine's enforcer slot (``mask_logits`` before every sampled token, ``update`` after).
+    """One reply's guard, in the engine's enforcer slot (``mask_logits`` before every sampled token, ``update`` after;
+    ``mask_rows`` is ``mask_logits`` for a whole batch).
 
     It never ends the reply itself (``update`` returns False). budget: tokens of thinking after which the tag is
     forced (None: no limit; 0: at once). closed_by: "model" (it wrote the tag itself), "guard" (it was about to end
@@ -77,7 +78,7 @@ class ThinkGuard:
         self.answered = False                    # the answer has begun
         self._closing: Optional[str] = None      # why the tag is being written, once the guard writes it
         self._forced: List[int] = []             # what is left of the tag
-        self._moved: Optional[torch.Tensor] = None   # whether the tag's first token stands in for an ending
+        self._moved: Optional[Tuple[torch.Tensor, int]] = None   # [i]: the tag's first token stands in for an ending
         self._tail = b""
 
     def _rest_of_tag(self) -> List[int]:
@@ -95,27 +96,67 @@ class ThinkGuard:
         begun = next((k for k in range(len(text)) if text[k:] in self.tokens.after), len(text))
         self.answered = bool(text[:begun].strip())
 
-    def mask_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """logits: [V]. Returned as they are once the answer has begun."""
+    def _next(self, device) -> Optional[Tuple]:
+        """What the next token's logits need: None (nothing), ("force", the only token that may come), ("mask", ids that
+        may not) or ("move", ids that may not and hand their best logit to the tag's first token)."""
         if self.answered:
-            return logits
+            return None
         if self.closed_by is not None:           # no ending without an answer
-            return logits.index_fill(0, self.tokens.endings(self._tail, logits.device, bare=True), float("-inf"))
+            return "mask", self.tokens.endings(self._tail, device, bare=True)
         if not self._forced and self.budget is not None and self.thinking_tokens >= self.budget:
             self._closing, self._forced = "budget", self._rest_of_tag()
         if self._forced:
-            out = torch.full_like(logits, float("-inf"))
-            out[self._forced[0]] = 0.0
-            return out
-        endings = self.tokens.endings(self._tail, logits.device)
-        if not endings.numel():
+            return "force", self._forced[0]
+        endings = self.tokens.endings(self._tail, device)
+        return ("move", endings) if endings.numel() else None
+
+    @staticmethod
+    def _apply(do: str, what, logits: torch.Tensor, guards: Sequence["ThinkGuard"]) -> None:
+        """What ``_next`` says, in place on logits [n, V], for the n guards it says the same of."""
+        if do == "force":
+            logits.fill_(float("-inf"))
+            logits[:, what] = 0.0
+            return
+        ending = logits.index_select(1, what).amax(1) if do == "move" else None
+        logits.index_fill_(1, what, float("-inf"))
+        if ending is not None:
+            first = logits[:, guards[0].tokens.close[0]]
+            moved = ending > first               # read only if this token is sampled: no extra device sync per step
+            first.copy_(torch.maximum(first, ending))
+            for i, guard in enumerate(guards):
+                guard._moved = (moved, i)
+
+    def mask_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """logits: [V]. Returned as they are once the answer has begun."""
+        step = self._next(logits.device)
+        if step is None:
             return logits
-        first = self.tokens.close[0]
-        ending = logits[endings].max()
-        out = logits.index_fill(0, endings, float("-inf"))
-        self._moved = ending > out[first]        # read only if this token is sampled: no extra device sync per step
-        out[first] = torch.maximum(out[first], ending)
-        return out
+        out = logits[None].clone()
+        self._apply(*step, out, [self])
+        return out[0]
+
+    @staticmethod
+    def mask_rows(guards: Sequence["ThinkGuard"], logits: torch.Tensor, rows: Sequence[int]) -> None:
+        """``mask_logits`` of guards[k] on logits[rows[k]] for every k, in place on logits [n, V]. Replies at the same
+        point share their device operations, so a batch of thinking replies costs what two or three of them do."""
+        groups: Dict[Tuple, Tuple] = {}
+        for guard, row in zip(guards, rows):
+            step = guard._next(logits.device)
+            if step is not None:
+                do, what = step                  # (the tensors of ids are kept by the ThinkTokens: one per set)
+                key = (do, what if do == "force" else id(what), id(guard.tokens))
+                members = groups.setdefault(key, (step, [], []))
+                members[1].append(guard)
+                members[2].append(row)
+        for step, members, at in groups.values():
+            if at == list(range(logits.shape[0])):
+                ThinkGuard._apply(*step, logits, members)
+            else:
+                # Pinned: a plain copy would wait for the decode step that is still running on the GPU.
+                index = torch.tensor(at, pin_memory=logits.is_cuda).to(logits.device, non_blocking=True)
+                part = logits.index_select(0, index)
+                ThinkGuard._apply(*step, part, members)
+                logits.index_copy_(0, index, part)
 
     def update(self, token_id: int) -> bool:
         if self.answered:
@@ -125,7 +166,7 @@ class ThinkGuard:
             return False
         if self._forced:
             self._forced.pop(0)
-        elif token_id == self.tokens.close[0] and self._moved is not None and bool(self._moved):
+        elif token_id == self.tokens.close[0] and self._moved is not None and bool(self._moved[0][self._moved[1]]):
             self._closing, self._forced = "guard", self.tokens.close[1:]
         else:
             self.thinking_tokens += 1

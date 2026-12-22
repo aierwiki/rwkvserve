@@ -145,13 +145,23 @@ async def _drain_prefill(engine):
         await engine.step()
 
 
+def think_guards(tok, n):
+    """Guards of n requests asked to think (rwkvserve.inference.think_guard), with the endings of the reader's chat
+    service: replies end with a blank line or the end-of-document token."""
+    from rwkvserve.inference.think_guard import ThinkGuard, ThinkTokens
+    tokens = ThinkTokens(tok, stop=["\n\n"], stop_token_ids=[0])
+    return [ThinkGuard(tokens) for _ in range(n)]
+
+
 async def bench_decode(model, tok, batch, steps, warmup, legacy, prompt_len=16, graph=False, graph_sizes=None,
-                       fused=None):
+                       fused=None, think=False):
     t0 = time.perf_counter()
     engine = make_engine(model, tok, batch, 512, legacy, graph, graph_sizes, fused)
     capture_s = time.perf_counter() - t0
+    guards = think_guards(tok, batch) if think else [None] * batch
     for i in range(batch):
-        await engine.add_request(f"d{i}", prompt_ids(i, prompt_len), {"max_tokens": 1 << 30, "temperature": 0})
+        await engine.add_request(f"d{i}", prompt_ids(i, prompt_len),
+                                 {"max_tokens": 1 << 30, "temperature": 0, "enforcer": guards[i]})
     await _drain_prefill(engine)
     for _ in range(warmup):
         await engine.step()
@@ -164,6 +174,8 @@ async def bench_decode(model, tok, batch, steps, warmup, legacy, prompt_len=16, 
     dt = time.perf_counter() - t0
     assert len(engine.scheduler_core.running_seqs) == batch
     out = {"batch": batch, "tokens_per_s": batch * steps / dt, "ms_per_step": 1000 * dt / steps}
+    if think:
+        out["still_thinking"] = sum(g.closed_by is None for g in guards)
     graphs = getattr(engine.scheduler_core, "graphs", None)
     if graphs is not None:
         out["graph_replays"] = graphs.replays
@@ -504,6 +516,9 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="compare compact vs legacy greedy tokens on a mixed workload on this device (with "
                          "--cuda-graph also graph vs eager)")
+    ap.add_argument("--think", action="store_true",
+                    help="decode requests asked to think: each has a guard that keeps its reply from ending inside "
+                         "the block")
     ap.add_argument("--cuda-graph", action="store_true", help="CUDA-graph decode steps")
     ap.add_argument("--fused-decode", action="store_true",
                     help="fused element-wise decode ops (torch.compile, bit-identical); with --check: compared "
@@ -613,14 +628,15 @@ def main():
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
             r = asyncio.run(bench_decode(model, tok, b, args.steps, args.warmup, args.legacy,
-                                         graph=args.cuda_graph, graph_sizes=graph_sizes, fused=fz))
+                                         graph=args.cuda_graph, graph_sizes=graph_sizes, fused=fz, think=args.think))
             if args.device.startswith("cuda"):
                 r["peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
             results["decode"].append(r)
             print(f"decode  batch {b:4d}: {r['tokens_per_s']:10.1f} tok/s  {r['ms_per_step']:8.2f} ms/step"
                   + (f"  peak {r['peak_mem_gb']:.1f} GB" if "peak_mem_gb" in r else "")
                   + (f"  (graph replays {r['graph_replays']}, engine built in {r['engine_build_s']:.1f}s)"
-                     if "graph_replays" in r else ""))
+                     if "graph_replays" in r else "")
+                  + (f"  ({r['still_thinking']} of {b} still thinking)" if args.think else ""))
 
         for n in [int(x) for x in args.prefill_lens.split(",") if x]:
             r = asyncio.run(bench_prefill(model, tok, n, args.chunk, args.legacy, fused=fz))
