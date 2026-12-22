@@ -4,9 +4,44 @@ Follows the Transformers AutoModel design pattern.
 """
 
 import os
+import threading
 import torch
 from typing import Optional, Union
 from .configuration import RWKVConfig
+
+
+def read_pth(path, mapped, **kwargs):
+    """``torch.load`` of a .pth file to the CPU.
+
+    mapped: the tensors are views of the file's pages. For weights that are copied on, to a GPU or into a model: they take
+    no host memory on the way. Whoever keeps the tensors must not map them, writing over the file would change them.
+    A thread reads the file ahead of the copying: a file that is not in the page cache would otherwise come in the small
+    pieces of page faults."""
+    if mapped:
+        try:
+            state = torch.load(path, map_location="cpu", mmap=True, **kwargs)
+        except RuntimeError:   # not a zip archive (an old PyTorch saved it), or a file system that cannot map files
+            pass
+        else:
+            threading.Thread(target=_read_through, args=(path,), daemon=True).start()
+            return state
+    return torch.load(path, map_location="cpu", **kwargs)
+
+
+def _read_through(path, block=16 << 20):
+    buffer = bytearray(block)
+    try:
+        with open(path, "rb", buffering=0) as f:
+            while f.readinto(buffer):
+                pass
+    except OSError:
+        pass
+
+
+def _straight_to(device):
+    """Whether weights go from the file's pages to this device. Measured on NVIDIA GPUs only: any other device gets them
+    from host memory."""
+    return str(device).startswith("cuda") and getattr(torch.version, "hip", None) is None
 
 
 MODEL_MAPPING = {
@@ -125,22 +160,18 @@ class AutoModel:
                                           strict=kwargs.pop("strict", True))
 
         config = RWKVConfig.from_pretrained(config_dir)
-        model = cls.from_config(config)
+        if isinstance(dtype, str):
+            dtype_map = {
+                "float32": torch.float32,
+                "fp32": torch.float32,
+                "float16": torch.float16,
+                "fp16": torch.float16,
+                "bfloat16": torch.bfloat16,
+                "bf16": torch.bfloat16,
+            }
+            dtype = dtype_map.get(dtype.lower(), torch.float32)
 
-        if dtype is not None:
-            if isinstance(dtype, str):
-                dtype_map = {
-                    "float32": torch.float32,
-                    "fp32": torch.float32,
-                    "float16": torch.float16,
-                    "fp16": torch.float16,
-                    "bfloat16": torch.bfloat16,
-                    "bf16": torch.bfloat16,
-                }
-                dtype = dtype_map.get(dtype.lower(), torch.float32)
-
-            model = model.to(dtype=dtype)
-
+        model = state_dict = None
         load_weights = kwargs.pop("load_weights", True)
         if load_weights:
             if weight_file is None:
@@ -153,6 +184,7 @@ class AutoModel:
                 )
 
             strict = kwargs.pop("strict", False)
+            straight = _straight_to(device)
 
             if weight_file.endswith(".safetensors"):
                 try:
@@ -164,18 +196,42 @@ class AutoModel:
                         "  pip install safetensors"
                     )
             else:
-                map_location = "cpu"
-                state_dict = torch.load(weight_file, map_location=map_location)
+                state_dict = read_pth(weight_file, mapped=straight)
 
             if isinstance(state_dict, dict) and "model" in state_dict:
                 state_dict = state_dict["model"]
 
-            model.load_state_dict(state_dict, strict=strict)
+            model = cls._from_tensors(config, state_dict, dtype, strict,
+                                      copy=not straight and weight_file.endswith(".safetensors"))
+
+        if model is None:   # no weights, or not all of them: the initial values stand for the others
+            model = cls.from_config(config)
+            if dtype is not None:
+                model = model.to(dtype=dtype)
+            if state_dict is not None:
+                model.load_state_dict(state_dict, strict=strict)
 
         if device is not None:
             model = model.to(device)
 
         return model
+
+    @classmethod
+    def _from_tensors(cls, config, tensors, dtype=None, strict=False, copy=False):
+        """The model with the loaded tensors as its parameters: no random values are made first only to be replaced, and
+        there is no second copy in host memory. copy: the parameters are to be copies (the tensors are views of a file).
+        None if a tensor is missing or has another shape, which is for ``load_state_dict`` of a complete model to sort
+        out: weights stored in another way, initial values for what the file does not hold, or an error message."""
+        with torch.device("meta"):
+            model = cls.from_config(config)
+        if dtype is not None:
+            model = model.to(dtype=dtype)
+        own = model.state_dict()
+        if (any(k not in tensors or tensors[k].shape != v.shape for k, v in own.items())
+                or (strict and len(tensors) != len(own))):
+            return None
+        model.load_state_dict({k: tensors[k].to(v.dtype, copy=copy).contiguous() for k, v in own.items()}, assign=True)
+        return None if any(t.is_meta for t in (*model.parameters(), *model.buffers())) else model
 
     @staticmethod
     def config_from_state_dict(state_dict, **overrides) -> RWKVConfig:
@@ -202,7 +258,7 @@ class AutoModel:
 
     @classmethod
     def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True):
-        state_dict = torch.load(weight_file, map_location="cpu", weights_only=True)
+        state_dict = read_pth(weight_file, mapped=_straight_to(device), weights_only=True)
         config = cls.config_from_state_dict(state_dict)
         if isinstance(dtype, str):
             dtype = {"float32": torch.float32, "fp32": torch.float32, "float16": torch.float16,
