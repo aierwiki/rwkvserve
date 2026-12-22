@@ -7,6 +7,7 @@ import torch
 import numpy as np
 from typing import List, Optional, Dict, Any, Union
 
+from rwkvserve.models.auto_model import check_tensors
 from rwkvserve.models.rwkv7 import RWKV7Model, RWKV7Config
 from rwkvserve.data.tokenizers import AutoTokenizer, TRIE_TOKENIZER, get_tokenizer
 from rwkvserve.utils.device import initialize_device
@@ -167,7 +168,7 @@ class InferencePipeline:
         )
         
         model = RWKV7Model(config)
-        model.load_state_dict(checkpoint, strict=False)
+        check_tensors(model_path, *model.load_state_dict(checkpoint, strict=False))
         dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(self.precision, torch.float32)
         model.to(device=self.device, dtype=dtype if self.device.type in ("cuda", "npu") else torch.float32)
         print(f"Model loaded: {n_layer} layers, {n_embd} dims, {vocab_size} vocab size")

@@ -44,6 +44,32 @@ def _straight_to(device):
     return str(device).startswith("cuda") and getattr(torch.version, "hip", None) is None
 
 
+def check_tensors(source, missing, unexpected, strict=False, allow_missing=()):
+    """Make an error that names the tensors out of what ``load_state_dict(..., strict=False)`` returned for ``source``.
+
+    A tensor of the model that the file lacks would keep its random initial value, and nothing would say so. Only those the
+    caller names may be missing (``allow_missing``: the beginnings of their names). Tensors that are not the model's are
+    ignored, unless strict."""
+    allowed = (allow_missing,) if isinstance(allow_missing, str) else tuple(allow_missing)
+    lost = [name for name in missing if not name.startswith(allowed)]
+    if lost or (strict and unexpected):
+        said = [f"{source} does not hold the weights of this model."]
+        if lost:
+            said.append(f"Not in it are {len(lost)} of the model's tensors: {_listed(lost)}.")
+        if unexpected:
+            said.append(f"Not the model's are {len(unexpected)} of its tensors: {_listed(unexpected)}.")
+        if lost:
+            said.append("To let some start from their initial values, name them: "
+                        "AutoModel.from_pretrained(..., allow_missing=(...)).")
+        raise ValueError(" ".join(said))
+    if missing:
+        print(f"Not in {source}, left at their initial values: {_listed(missing)}")
+
+
+def _listed(names, most=20):
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
 MODEL_MAPPING = {
     "rwkv7": "RWKV7Model",
 }
@@ -119,7 +145,10 @@ class AutoModel:
             device: Device ("cpu", "cuda", "cuda:0", etc.)
             dtype: Data type ("fp32", "fp16", "bf16" or torch.dtype)
             **kwargs: Extra arguments:
-                - strict: Whether to strictly match weights (default False)
+                - strict: Tensors of the file that are not the model's are an error, too (default False: they are
+                  ignored; True for a bare .pth file)
+                - allow_missing: Tensors the file may lack, by the beginnings of their names, e.g. ("head.",): they
+                  keep their initial values. Any other tensor that is missing is an error (default: none may be)
                 - load_weights: Whether to load weights (default True)
 
         Returns:
@@ -156,8 +185,8 @@ class AutoModel:
         if (weight_file is not None and weight_file.endswith(".pth")
                 and not os.path.isfile(os.path.join(config_dir, "config.json"))):
             # An official RWKV-7 release (a bare .pth): read the architecture off the weights.
-            return cls._from_official_pth(weight_file, device=device, dtype=dtype,
-                                          strict=kwargs.pop("strict", True))
+            return cls._from_official_pth(weight_file, device=device, dtype=dtype, strict=kwargs.pop("strict", True),
+                                          allow_missing=kwargs.pop("allow_missing", ()))
 
         config = RWKVConfig.from_pretrained(config_dir)
         if isinstance(dtype, str):
@@ -204,12 +233,13 @@ class AutoModel:
             model = cls._from_tensors(config, state_dict, dtype, strict,
                                       copy=not straight and weight_file.endswith(".safetensors"))
 
-        if model is None:   # no weights, or not all of them: the initial values stand for the others
+        if model is None:   # no weights are wanted, or they are stored in another way, or not all of them are there
             model = cls.from_config(config)
             if dtype is not None:
                 model = model.to(dtype=dtype)
             if state_dict is not None:
-                model.load_state_dict(state_dict, strict=strict)
+                check_tensors(weight_file, *model.load_state_dict(state_dict, strict=False), strict,
+                              kwargs.pop("allow_missing", ()))
 
         if device is not None:
             model = model.to(device)
@@ -221,7 +251,7 @@ class AutoModel:
         """The model with the loaded tensors as its parameters: no random values are made first only to be replaced, and
         there is no second copy in host memory. copy: the parameters are to be copies (the tensors are views of a file).
         None if a tensor is missing or has another shape, which is for ``load_state_dict`` of a complete model to sort
-        out: weights stored in another way, initial values for what the file does not hold, or an error message."""
+        out: weights stored in another way, initial values for what the file may lack, or an error message."""
         with torch.device("meta"):
             model = cls.from_config(config)
         if dtype is not None:
@@ -257,7 +287,7 @@ class AutoModel:
         return RWKVConfig(**values)
 
     @classmethod
-    def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True):
+    def _from_official_pth(cls, weight_file, device="cpu", dtype=None, strict=True, allow_missing=()):
         state_dict = read_pth(weight_file, mapped=_straight_to(device), weights_only=True)
         config = cls.config_from_state_dict(state_dict)
         if isinstance(dtype, str):
@@ -270,9 +300,10 @@ class AutoModel:
         if dtype is not None:
             state_dict = {k: v.to(dtype) if v.is_floating_point() else v for k, v in state_dict.items()}
         missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
-        if missing or (strict and unexpected):
-            raise ValueError(f"Official weights do not match RWKV7Model: missing {missing[:5]}, "
-                             f"unexpected {unexpected[:5]}")
+        check_tensors(weight_file, missing, unexpected, strict, allow_missing)
+        if missing:   # allowed: a model with its initial values takes the others
+            model = cls.from_config(config).to(dtype=state_dict["emb.weight"].dtype)
+            model.load_state_dict(state_dict, strict=False)
         return model.to(device) if device is not None else model
 
     @classmethod
