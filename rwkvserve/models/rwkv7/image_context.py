@@ -45,7 +45,8 @@ class ImageContext:
                  runs2=None):
         """mask: [B, T] bool, positions whose linear maps get the low-rank delta (ignored without ``lora``).
         lora: module with ``delta(name, layer, x)``, ``w0`` / ``a0`` of shape [n_layer, C] and ``scale``
-            (``rwkvtune.vision.reader.ImageLoRA``).
+            (``rwkvtune.vision.reader.ImageLoRA``). One that holds the delta's factors as ``A_<name>`` [n_layer, r, in] and
+            ``B_<name>`` [n_layer, out, r] can be part of a fused block (``fused_block.py``).
         inject: {layer: [B, T, C]} residual additions (zero outside image positions).
         collect: keep every block's output in ``self.hidden``.
         mask_any: False when the caller knows that ``mask`` has no True position (saves a device sync).
@@ -58,6 +59,7 @@ class ImageContext:
         self.mask = None if self.rows is None else mask.unsqueeze(-1)
         self.inject = inject or {}
         self.hidden = [] if collect else None
+        self.fused = None   # the adapters as ``fused_block.py`` takes them, made by the first block that does
 
     @staticmethod
     def _positions(mask, runs, lora):
@@ -69,21 +71,23 @@ class ImageContext:
         rows = mask.flatten().nonzero()[:, 0]
         return (rows, stretches(rows)) if rows.shape[0] else (None, None)
 
-    def _adapters(self):
+    def placed_adapters(self):
+        """[(lora, rows of [B * T, C], their stretches)] of the adapters in use, rows or stretches: all that ``linear`` and
+        ``offset`` add. ``fused_block.py`` runs any context that tells it this (rwkvtune's too)."""
         return [(lora, rows, runs) for lora, rows, runs in ((self.lora, self.rows, self.runs), (self.lora2, self.rows2, self.runs2))
                 if rows is not None or runs is not None]
 
     def linear(self, name, layer, x, y):
         """Adds the adapters' deltas to y (contiguous, changed in place), a linear map's output for x. They are computed for
         their positions only, like rwkvtune's ImageContext: products of the same shapes, so both give the same bits."""
-        for lora, rows, runs in self._adapters():
+        for lora, rows, runs in self.placed_adapters():
             add_delta_(y, x, rows, runs, lambda rows_of_x: lora.delta(name, layer, rows_of_x))
         return y
 
     def offset(self, name, layer, pre):
         """Adds the adapters' per-channel offsets to pre (contiguous, changed in place) at their positions."""
         flat = pre.view(-1, pre.shape[-1])
-        for lora, rows, runs in self._adapters():
+        for lora, rows, runs in self.placed_adapters():
             d = lora.scale * getattr(lora, name)[layer].to(pre.dtype)
             if runs is None:
                 flat.index_add_(0, rows, d.expand(rows.shape[0], -1))

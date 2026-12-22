@@ -239,6 +239,8 @@ Reasoning 参数:
   --dtype {fp32,fp16,bf16}    模型精度
   --max-batch-size N          最大批大小（默认: 32）
   --prefill-chunk-size N      Chunked Prefill 块大小（默认: 512）
+  --fused-block               每层合成一次 C++ 调用，用融合核，预填和解码都用（也可设 RWKVSERVE_FUSED_BLOCK=1）：
+                              结果逐位相同，更快；只对 CUDA/ROCm 上的 bf16 起作用；第一次启动时编译；默认关
   --pp N                      流水线并行：每个模型的各层分到同一进程里的 N 张 GPU（默认 1）。不带 --gpus 时
                               从模型设备起连续 N 张；带 --gpus 时编号每 N 个一组，每组一个数据并行进程
   --pp-layers N1,N2,...       每段的层数（默认按参数字节数均衡）

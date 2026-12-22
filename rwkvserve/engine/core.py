@@ -63,6 +63,7 @@ class RWKVEngine:
         cuda_graph_sizes: Optional[Union[List[int], str]] = None,
         graph_backend: Optional[Any] = None,
         fused_decode: Optional[bool] = None,
+        fused_block: Optional[bool] = None,
     ):
         """compact_state: decode in place on a dense slot region with batched sampling (default;
         see SchedulerCore). False or RWKVSERVE_LEGACY_DECODE=1: the previous gather/scatter path.
@@ -71,7 +72,9 @@ class RWKVEngine:
         cuda_graph_sizes: None (default ladder; padded batches are not bit-identical to eager) or "all"
         (every size up to max_batch_size: bit-identical) or a list of sizes.
         fused_decode: fused element-wise ops in single-token steps (bit-identical; see SchedulerCore).
-        None: RWKVSERVE_FUSED_DECODE (default off)."""
+        None: RWKVSERVE_FUSED_DECODE (default off).
+        fused_block: every block as one C++ call, in prefill and decoding (bit-identical; see SchedulerCore).
+        None: RWKVSERVE_FUSED_BLOCK (default off)."""
         self.model = model
         self.tokenizer = tokenizer
         self.device = next(model.parameters()).device
@@ -92,6 +95,7 @@ class RWKVEngine:
             cuda_graph_sizes=cuda_graph_sizes,
             graph_backend=graph_backend,
             fused_decode=fused_decode,
+            fused_block=fused_block,
         )
 
         self.state_cache = state_cache

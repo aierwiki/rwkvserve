@@ -148,6 +148,7 @@ class SchedulerCore:
         cuda_graph_sizes: Optional[Union[List[int], str]] = None,
         graph_backend: Optional[Any] = None,
         fused_decode: Optional[bool] = None,
+        fused_block: Optional[bool] = None,
     ):
         """cuda_graph: CUDA-graph decode (compact layout; captured here, which needs the model on its device).
         cuda_graph_sizes: captured batch sizes (default: 1..8, then steps of 8/16/32 up to max_batch_size; a
@@ -158,7 +159,15 @@ class SchedulerCore:
             rwkvserve.models.rwkv7.fused_decode). None: on with cuda_graph (unless RWKVSERVE_FUSED_DECODE is set), else
             the model's setting (RWKVSERVE_FUSED_DECODE, default off); True / False: set it on this model's layers.
             Measured 12-18: with graphs 13-30% faster on an A100 (batch 1: 142 -> 182 tok/s), bit-identical on A100
-            and W7900D; in eager decoding the compiled calls cost more CPU time than they save, hence graphs only."""
+            and W7900D; in eager decoding the compiled calls cost more CPU time than they save, hence graphs only.
+        fused_block: every block as one C++ call with fused kernels, in prefill and decoding (bit-identical; bf16 on
+            CUDA/ROCm; see rwkvserve.models.rwkv7.fused_block; takes the place of fused_decode). None: the model's setting
+            (RWKVSERVE_FUSED_BLOCK, default off); True / False: set it on this model's blocks."""
+        if fused_block is not None:
+            from rwkvserve.models.rwkv7.model import RWKV7Block
+            for m in model.modules():
+                if isinstance(m, RWKV7Block):
+                    m.fused_block = bool(fused_block)
         if fused_decode is None and cuda_graph and os.environ.get("RWKVSERVE_FUSED_DECODE") is None:
             fused_decode = True
         if fused_decode is not None:
@@ -1052,6 +1061,7 @@ def create_scheduler_core(
     cuda_graph: bool = False,
     cuda_graph_sizes: Optional[Union[List[int], str]] = None,
     fused_decode: Optional[bool] = None,
+    fused_block: Optional[bool] = None,
 ) -> SchedulerCore:
     """
     Create a SchedulerCore instance.
@@ -1075,4 +1085,5 @@ def create_scheduler_core(
         cuda_graph=cuda_graph,
         cuda_graph_sizes=cuda_graph_sizes,
         fused_decode=fused_decode,
+        fused_block=fused_block,
     )

@@ -293,6 +293,9 @@ Runtime:
   --dtype {fp32,fp16,bf16}    Model precision
   --max-batch-size N          Max batch size (default: 32)
   --prefill-chunk-size N      Chunked prefill block size (default: 512)
+  --fused-block               Every block as one C++ call with fused kernels, in prefill and decoding (or
+                              RWKVSERVE_FUSED_BLOCK=1): bit-identical, faster; bf16 on CUDA/ROCm, elsewhere
+                              without effect; compiled at the first start; off by default
   --cuda-graph                Replay CUDA graphs for decode steps (captured at startup; off by default;
                               with --pp one graph per stage and batch size)
   --pp N                      Pipeline parallelism: each model's layers split across N GPUs in one process

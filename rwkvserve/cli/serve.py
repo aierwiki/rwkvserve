@@ -426,6 +426,12 @@ Use --pp N to split each model's layers across N GPUs in one process:
              "a batch is padded to the next size (not bit-identical to eager decoding), larger batches run "
              "eagerly. 'all': every size up to --max-batch-size (bit-identical; ~0.1 s capture per size)",
     )
+    runtime_group.add_argument(
+        "--fused-block",
+        action="store_true",
+        help="Run every block as one C++ call with fused kernels, in prefill and decoding (bit-identical, faster; bf16 on "
+             "CUDA/ROCm, elsewhere without effect; compiled at the first start; off by default)",
+    )
 
     server_group = parser.add_argument_group("Server arguments")
     server_group.add_argument(
@@ -647,6 +653,8 @@ Use --pp N to split each model's layers across N GPUs in one process:
             from rwkvserve.inference.cuda_graph import parse_sizes
             config.cuda_graph = True
             config.cuda_graph_sizes = parse_sizes(args.cuda_graph_sizes)
+        if args.fused_block:
+            config.engine_kwargs["fused_block"] = True
 
         if args.pp > 1 or pp_layers:
             config.pp_size = args.pp

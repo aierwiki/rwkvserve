@@ -41,6 +41,7 @@ try:
     from .operators import rwkv7_wkv, load_wkv7_operator, resolve_wkv_operator
 except ImportError:
     from rwkvserve.models.rwkv7.operators import rwkv7_wkv, load_wkv7_operator, resolve_wkv_operator
+from . import fused_block as _fb
 from . import fused_decode as _fd
 from . import pipeline as _pp
 
@@ -429,6 +430,8 @@ class RWKV7ChannelMix(nn.Module):
 class RWKV7Block(nn.Module):
     """RWKV7 transformer block."""
 
+    fused_block = None   # True / False: run it as one C++ call where possible (fused_block.py); None: RWKVSERVE_FUSED_BLOCK
+
     def __init__(self, config, layer_id):
         super().__init__()
         self.config = config
@@ -454,6 +457,10 @@ class RWKV7Block(nn.Module):
             x = self._apply_layer_norm(self.ln0, x)
         if img is not None:
             x = img.entry(self.layer_id, x)
+        if _fb.enabled(self):
+            out = _fb.forward(self, x, v_first, img)
+            if out is not None:
+                return out
 
         x_ln1 = self._apply_layer_norm(self.ln1, x)
         x_att, v_first = (self.att(x_ln1, v_first) if img is None else self.att(x_ln1, v_first, img))
@@ -484,6 +491,10 @@ class RWKV7Block(nn.Module):
             x = self._apply_layer_norm(self.ln0, x)
         if img is not None:
             x = img.entry(self.layer_id, x)
+        if _fb.enabled(self):
+            out = _fb.forward_with_state(self, x, v_first, layer_state, img, inplace)
+            if out is not None:
+                return out
 
         x_ln1 = self._apply_layer_norm(self.ln1, x)
         x_att, v_first, new_att_x, new_att_kv = self.att.forward_with_state(

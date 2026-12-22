@@ -52,6 +52,14 @@ def _kernel_cflags(defines) -> list:
         '--use_fast_math', '-O3', '-Xptxas -O3', '--extra-device-vectorization']
 
 
+def _elementwise_cflags(defines) -> list:
+    """Flags for the fused element-wise kernels (block_cuda.cu). No fast-math: they are memory-bound and must round
+    exactly as PyTorch's eager bf16 ops (fp32 denormals kept, no a*b+c contraction across a bf16 rounding)."""
+    if _is_hip():
+        return list(defines) + ['-O3']
+    return ['-res-usage'] + list(defines) + ['-O3', '-Xptxas -O3', '--extra-device-vectorization']
+
+
 def _infctx_cuda_cflags() -> list:
     # -std and the C++ ABI are left to torch.utils.cpp_extension: recent PyTorch
     # requires C++20 and sets its own ABI flag, so forcing -std=c++17 or
@@ -67,12 +75,14 @@ def op_namespace(kind: str, head_size: int) -> str:
     return f"rwkvserve_{kind}_h{int(head_size)}"
 
 
-def _build_op_library(name: str, sources, cuda_defines) -> None:
-    """JIT-build (or load the cached build of) a TORCH_LIBRARY extension registering namespace ``name``."""
+def _build_op_library(name: str, sources, cuda_defines, cxx_defines=(), cuda_flags=None) -> None:
+    """JIT-build (or load the cached build of) a TORCH_LIBRARY extension registering namespace ``name``.
+    cuda_flags: the function that adds the compiler flags to the defines (default: the WKV kernels' flags)."""
     from torch.utils.cpp_extension import load
     define = f'-DRWKV_OP_NS={name}'
     load(name=name, sources=list(sources), is_python_module=False, verbose=False,
-         extra_cflags=['-O3', define], extra_cuda_cflags=_kernel_cflags([define] + list(cuda_defines)))
+         extra_cflags=['-O3', define] + list(cxx_defines),
+         extra_cuda_cflags=(cuda_flags or _kernel_cflags)([define] + list(cuda_defines)))
 
 
 def _get_rank():
@@ -331,9 +341,14 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
             a = a.to(torch.bfloat16) if a.dtype != torch.bfloat16 else a
             b = b.to(torch.bfloat16) if b.dtype != torch.bfloat16 else b
             q, w, k, v, a, b = [i.view(B, T + pad, HC//head_size, head_size) for i in [q, w, k, v, a, b]]
-            y_chunk = WindBackstepping.apply(w, q, k, v, a, b)
+            if torch.is_grad_enabled() and any(i.requires_grad for i in (q, w, k, v, a, b)):
+                y_chunk = WindBackstepping.apply(w, q, k, v, a, b)
+            else:   # the states for backward (40 KB a token at C = 2048) are not kept
+                y_chunk, none = torch.empty_like(v), v.new_empty(0, dtype=torch.float32)
+                with torch.no_grad():
+                    op_forward(w, q, k, v, a, b, y_chunk, none, none)
             y_tensor = cast(torch.Tensor, y_chunk)
-            return torch.reshape(y_tensor, (B, T + pad, HC))[:, :T, :]
+            return torch.reshape(y_tensor, (B, T + pad, HC))[:, :T, :].contiguous()
 
         _cuda_operator_train[head_size] = RUN_CUDA_RWKV7g
 
@@ -473,6 +488,35 @@ def load_cuda_operator_inference(head_size: int = 64) -> Callable:
             print("RWKV7s CUDA inference operator ready (with state support)")
 
         return _cuda_operator_inference[head_size]
+
+
+_cuda_operator_block = []   # [torch.ops namespace, or None if it did not build]
+
+
+def load_cuda_operator_block():
+    """A whole block in one call (``cuda/block_op.cpp``, used by ``rwkv7.fused_block``): the ``torch.ops`` namespace, or None
+    (with a warning) where it cannot be built."""
+    with _load_lock:
+        if not _cuda_operator_block:
+            import torch
+            name = op_namespace('block', 64)
+            folder = os.path.join(os.path.dirname(__file__), 'cuda')
+            cached, start = _check_cache_exists(name), time.time()
+            if not cached and _should_print_compile_info():
+                print("First-time compilation of the fused RWKV7 block", flush=True)
+            try:
+                with _interprocess_build_lock(name):
+                    _build_op_library(name, [os.path.join(folder, 'block_op.cpp'), os.path.join(folder, 'block_cuda.cu')], (),
+                                      cxx_defines=[f"-DRWKV_NS_WKV7S={op_namespace('wkv7s', 64)}",
+                                                   f"-DRWKV_NS_WKV7={op_namespace('wind_backstepping', 64)}"],
+                                      cuda_flags=_elementwise_cflags)
+                _cuda_operator_block.append(getattr(torch.ops, name))
+                if _should_print_compile_info():
+                    print(f"Fused RWKV7 block loaded ({time.time() - start:.2f}s)", flush=True)
+            except Exception as e:
+                print(f"Warning: the fused RWKV7 block did not build, running without it: {e}")
+                _cuda_operator_block.append(None)
+        return _cuda_operator_block[0]
 
 
 # ============================================================================

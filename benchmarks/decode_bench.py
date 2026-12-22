@@ -27,6 +27,8 @@ Examples:
   # fused element-wise decode ops (bit-identical): throughput, and the checks against the unfused eager decode
   python benchmarks/decode_bench.py --random 1.5b --fused-decode --cuda-graph
   python benchmarks/decode_bench.py --random 1.5b --check --cuda-graph --fused-decode
+  # every block as one C++ call (bit-identical), decode and prefill; with --check / --check-decode against the module code
+  python benchmarks/decode_bench.py --random 1.5b --fused-block
   # multimodal serving (a parquet with image + question columns, or a folder of images)
   python benchmarks/decode_bench.py --reader /path/reader_dir --images /path/mmstar.parquet --requests 64 \
       --concurrency 1,4,16,64
@@ -102,6 +104,9 @@ def load_tokenizer():
     return tok
 
 
+OFF = {"fused_decode": False, "fused_block": False}
+
+
 def sync(device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -111,10 +116,12 @@ def make_engine(model, tok, batch, chunk, legacy, graph=False, graph_sizes=None,
     from rwkvserve.engine.core import RWKVEngine
     kwargs = {}
     params = inspect.signature(RWKVEngine.__init__).parameters
-    if "fused_decode" in params:
-        kwargs["fused_decode"] = bool(fused)
-    elif fused:
-        raise SystemExit("--fused-decode needs the new code")
+    for option in ("fused_decode", "fused_block"):
+        wanted = bool((fused or {}).get(option))
+        if option in params:
+            kwargs[option] = wanted
+        elif wanted:
+            raise SystemExit(f"--{option.replace('_', '-')} needs the new code")
     if "compact_state" in params:
         kwargs["compact_state"] = not legacy
     elif legacy:
@@ -139,7 +146,7 @@ async def _drain_prefill(engine):
 
 
 async def bench_decode(model, tok, batch, steps, warmup, legacy, prompt_len=16, graph=False, graph_sizes=None,
-                       fused=False):
+                       fused=None):
     t0 = time.perf_counter()
     engine = make_engine(model, tok, batch, 512, legacy, graph, graph_sizes, fused)
     capture_s = time.perf_counter() - t0
@@ -164,8 +171,8 @@ async def bench_decode(model, tok, batch, steps, warmup, legacy, prompt_len=16, 
     return out
 
 
-async def bench_prefill(model, tok, length, chunk, legacy, repeats=2):
-    engine = make_engine(model, tok, 1, chunk, legacy)
+async def bench_prefill(model, tok, length, chunk, legacy, repeats=2, fused=None):
+    engine = make_engine(model, tok, 1, chunk, legacy, fused=fused)
     best = None
     for r in range(repeats + 1):   # the first run warms up
         n = length if r else min(length, 2 * chunk)
@@ -184,7 +191,7 @@ async def bench_prefill(model, tok, length, chunk, legacy, repeats=2):
 
 
 async def mixed_workload(model, tok, legacy, seed=0, steps=300, max_batch=16, chunk=64, graph=False,
-                         graph_sizes=None, fused=False):
+                         graph_sizes=None, fused=None):
     """Greedy tokens of a workload with requests joining, finishing and being aborted at different steps."""
     rng = random.Random(seed)
     engine = make_engine(model, tok, max_batch, chunk, legacy, graph, graph_sizes, fused)
@@ -211,16 +218,16 @@ async def mixed_workload(model, tok, legacy, seed=0, steps=300, max_batch=16, ch
     return out
 
 
-def graph_bitwise_check(model, tok, sizes, fused=False):
+def graph_bitwise_check(model, tok, sizes, fused):
     """One decode step per captured size, graph replay vs eager on identical random states: (size, logits equal,
-    states equal) per size. Bit-for-bit equality is expected (same kernels, same shapes). fused: the graphs are
-    captured with fused decode ops, the eager reference runs without them."""
+    states equal) per size. Bit-for-bit equality is expected (same kernels, same shapes). The graphs are captured with the
+    options ``fused``, the eager reference runs without them."""
     from rwkvserve.inference.scheduler_core import SchedulerCore, SequenceState
     if sizes == "all":
         sizes = list(range(1, 17))
     n = max(sizes)
-    graph = SchedulerCore(model, tok, max_batch_size=n, cuda_graph=True, cuda_graph_sizes=sizes, fused_decode=fused)
-    eager = SchedulerCore(model, tok, max_batch_size=n, fused_decode=False)
+    graph = SchedulerCore(model, tok, max_batch_size=n, cuda_graph=True, cuda_graph_sizes=sizes, **fused)
+    eager = SchedulerCore(model, tok, max_batch_size=n, **OFF)
     out = []
     for size in graph.graphs.sizes:
         g = torch.Generator(device=model.emb.weight.device).manual_seed(size)
@@ -241,23 +248,24 @@ def graph_bitwise_check(model, tok, sizes, fused=False):
     return out
 
 
-def _set_fused(model, flag):
-    from rwkvserve.models.rwkv7.model import RWKV7ChannelMix, RWKV7TimeMix
+def _set_fused(model, fused):
+    from rwkvserve.models.rwkv7.model import RWKV7Block, RWKV7ChannelMix, RWKV7TimeMix
     for m in model.modules():
         if isinstance(m, (RWKV7TimeMix, RWKV7ChannelMix)):
-            m.fused_decode = flag
+            m.fused_decode = fused["fused_decode"]
+        elif isinstance(m, RWKV7Block):
+            m.fused_block = fused["fused_block"]
 
 
-def decode_lockstep_check(model, tok, batch, steps, graph, graph_sizes=None, fused=True, seed=0):
-    """Greedy decode of ``batch`` sequences for ``steps`` steps from identical random states, the candidate (fused
-    decode ops if ``fused``, CUDA-graph replays if ``graph``) against the unfused eager decode, in lockstep: steps
+def decode_lockstep_check(model, tok, batch, steps, graph, graph_sizes, fused, seed=0):
+    """Greedy decode of ``batch`` sequences for ``steps`` steps from identical random states, the candidate (with the
+    options ``fused``, CUDA-graph replays if ``graph``) against the module code's eager decode, in lockstep: steps
     whose fp32 logits are bitwise equal, steps whose greedy tokens agree, and whether the final states are bitwise
     equal."""
     from rwkvserve.inference.scheduler_core import SchedulerCore, SequenceState
     n = max(batch, max(graph_sizes) if graph and graph_sizes and graph_sizes != "all" else batch)
-    cand = SchedulerCore(model, tok, max_batch_size=n, cuda_graph=graph, cuda_graph_sizes=graph_sizes,
-                         fused_decode=fused)
-    ref = SchedulerCore(model, tok, max_batch_size=n, fused_decode=False)
+    cand = SchedulerCore(model, tok, max_batch_size=n, cuda_graph=graph, cuda_graph_sizes=graph_sizes, **fused)
+    ref = SchedulerCore(model, tok, max_batch_size=n, **OFF)
     g = torch.Generator(device=model.emb.weight.device).manual_seed(seed)
     for key, t in ref.state_pool.items():
         t.copy_(0.1 * torch.randn(t.shape, generator=g, device=t.device).to(t.dtype))
@@ -271,7 +279,7 @@ def decode_lockstep_check(model, tok, batch, steps, graph, graph_sizes=None, fus
     for step in range(steps):
         _set_fused(model, fused)
         a = cand._decode_logits(seqs[0]).clone()
-        _set_fused(model, False)
+        _set_fused(model, OFF)
         b = ref._decode_logits(seqs[1])
         same_logits += torch.equal(a, b)
         ta, tb = a.argmax(-1).tolist(), b.argmax(-1).tolist()
@@ -282,7 +290,7 @@ def decode_lockstep_check(model, tok, batch, steps, graph, graph_sizes=None, fus
             s0.last_token_id, s1.last_token_id = x0, x1
     same_states = all(torch.equal(cand.state_pool[k][:, :batch], ref.state_pool[k][:, :batch]) for k in ref.state_pool)
     cand.running_seqs, ref.running_seqs = [], []
-    _set_fused(model, None)
+    _set_fused(model, dict.fromkeys(OFF))
     return {"batch": batch, "graph": graph, "steps": steps, "logits_equal_steps": same_logits,
             "token_equal_steps": same_tokens, "final_states_equal": same_states, "first_diff": first_diff,
             "graph_replays": cand.graphs.replays if cand.graphs is not None else 0}
@@ -419,7 +427,8 @@ async def bench_multimodal(args):
         model_name = "reader"
         config = ModelConfig(name=model_name, path=args.reader, device=args.device, dtype=args.dtype,
                              max_batch_size=args.max_batch_size, cuda_graph=args.cuda_graph,
-                             cuda_graph_sizes=parse_sizes(args.cuda_graph_sizes))
+                             cuda_graph_sizes=parse_sizes(args.cuda_graph_sizes),
+                             engine_kwargs={"fused_block": True} if args.fused_block else {})
         cache = {"cache_level": "prefix" if args.cache else "none", "max_cache_memory_gb": 4.0,
                  "cache_first_message": False}
         app = create_app(models=[config], cache_config=cache)
@@ -499,6 +508,9 @@ def main():
     ap.add_argument("--fused-decode", action="store_true",
                     help="fused element-wise decode ops (torch.compile, bit-identical); with --check: compared "
                          "against the unfused eager decode")
+    ap.add_argument("--fused-block", action="store_true",
+                    help="every block as one C++ call with fused kernels, in decode and prefill (bit-identical); with "
+                         "--check: compared against the module code")
     ap.add_argument("--cuda-graph-sizes", default=None,
                     help="captured batch sizes (default ladder; padded, not bit-identical to eager) or 'all' (every "
                          "size up to the batch: bit-identical)")
@@ -546,23 +558,24 @@ def main():
     print(f"model: {args.model or 'random ' + args.random}  layers={model.config.n_layer} "
           f"n_embd={model.config.n_embd}  {args.dtype} on {args.device}"
           f"  path={'legacy (gather/scatter)' if args.legacy else 'default'}"
-          f"{'  cuda graph' if args.cuda_graph else ''}{'  fused decode' if args.fused_decode else ''}")
+          f"{'  cuda graph' if args.cuda_graph else ''}{'  fused decode' if args.fused_decode else ''}"
+          f"{'  fused block' if args.fused_block else ''}")
     if args.device.startswith("cuda"):
         print(f"gpu: {torch.cuda.get_device_name()}  torch {torch.__version__}")
     results = {"args": vars(args), "decode": [], "prefill": []}
     from rwkvserve.inference.cuda_graph import parse_sizes
     graph_sizes = parse_sizes(args.cuda_graph_sizes)
+    fz = {"fused_decode": args.fused_decode, "fused_block": args.fused_block}
 
     with torch.no_grad():
         if args.check:
-            fz = args.fused_decode
-            tag = " (fused decode vs unfused eager)" if fz else ""
+            tag = " (fused vs unfused eager)" if any(fz.values()) else ""
             new = asyncio.run(mixed_workload(model, tok, legacy=False))
             old = asyncio.run(mixed_workload(model, tok, legacy=True))
             results["check"] = compare_tokens(new, old, "compact vs legacy")
-            if fz:
-                fused = asyncio.run(mixed_workload(model, tok, legacy=False, fused=True))
-                results["check_fused"] = compare_tokens(fused, new, "fused decode vs unfused eager")
+            if any(fz.values()):
+                fused = asyncio.run(mixed_workload(model, tok, legacy=False, fused=fz))
+                results["check_fused"] = compare_tokens(fused, new, "fused vs unfused eager")
             if args.cuda_graph:
                 graph = asyncio.run(mixed_workload(model, tok, legacy=False, graph=True, graph_sizes=graph_sizes,
                                                    fused=fz))
@@ -580,11 +593,10 @@ def main():
         if args.check_decode:
             results["check_decode"] = []
             for b in [int(x) for x in args.check_decode.split(",") if x]:
-                r = decode_lockstep_check(model, tok, b, args.check_steps, args.cuda_graph, graph_sizes,
-                                          fused=args.fused_decode)
+                r = decode_lockstep_check(model, tok, b, args.check_steps, args.cuda_graph, graph_sizes, fz)
                 results["check_decode"].append(r)
                 print(f"check-decode batch {b:3d}{' cuda graph' if args.cuda_graph else ' eager'}"
-                      f"{' fused' if args.fused_decode else ''} vs eager: logits bitwise "
+                      f"{' fused' if any(fz.values()) else ''} vs eager: logits bitwise "
                       f"equal in {r['logits_equal_steps']}/{r['steps']} steps, tokens equal in "
                       f"{r['token_equal_steps']}/{r['steps']}, final states "
                       f"{'bitwise equal' if r['final_states_equal'] else 'DIFFER'}"
@@ -601,7 +613,7 @@ def main():
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
             r = asyncio.run(bench_decode(model, tok, b, args.steps, args.warmup, args.legacy,
-                                         graph=args.cuda_graph, graph_sizes=graph_sizes, fused=args.fused_decode))
+                                         graph=args.cuda_graph, graph_sizes=graph_sizes, fused=fz))
             if args.device.startswith("cuda"):
                 r["peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
             results["decode"].append(r)
@@ -611,7 +623,7 @@ def main():
                      if "graph_replays" in r else ""))
 
         for n in [int(x) for x in args.prefill_lens.split(",") if x]:
-            r = asyncio.run(bench_prefill(model, tok, n, args.chunk, args.legacy))
+            r = asyncio.run(bench_prefill(model, tok, n, args.chunk, args.legacy, fused=fz))
             results["prefill"].append(r)
             print(f"prefill {n:6d} tokens (chunk {args.chunk}): {r['ms_to_first_token']:9.1f} ms to first token"
                   f"  {r['prompt_tokens_per_s']:10.1f} tok/s")
