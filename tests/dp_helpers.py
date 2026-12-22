@@ -32,6 +32,12 @@ def text_worker(rank):
     AsyncChatCompletionService._prepare_prompt = prepare
 
 
+def exit_rank_1(rank):
+    _threads()
+    if rank == 1:
+        os._exit(5)
+
+
 def fail_rank_1(rank):
     _threads()
     if rank == 1:

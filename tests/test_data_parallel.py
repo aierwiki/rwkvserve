@@ -512,6 +512,113 @@ def test_a_dead_worker_fails_its_requests_and_leaves_the_rotation(text_dir, aloo
     assert not any(p.is_alive() for p in engine.workers)
 
 
+class Late:
+    """A worker process whose exit code is there only ``seconds`` after it could be. On Linux a process that holds a
+    CUDA context does that: its pipes are closed, its sentinel is ready, and it can be reaped only when the context is
+    released (30 to 80 ms later on an L4, 2026-12-23)."""
+
+    def __init__(self, process, seconds):
+        self._process, self._seconds, self._since = process, seconds, None
+
+    @property
+    def exitcode(self):
+        code = self._process.exitcode
+        if code is not None and self._since is None:
+            self._since = time.monotonic()
+        return code if code is not None and time.monotonic() - self._since >= self._seconds else None
+
+    def __getattr__(self, name):
+        return getattr(self._process, name)
+
+
+async def kill_the_worker_of(loaded, conv):
+    """A stream on a worker and a request that kills it: (the stream, the request as a task, the rank of the worker),
+    as soon as the engine has found the worker's pipe closed."""
+    engine, create = loaded.data_parallel_engine, loaded.chat_service.create_chat_completion
+    stream = await create(request(conv, stream=True, max_tokens=10 ** 6))
+    await stream.__anext__()
+    kill = conv + [{"role": "assistant", "content": "Sure."}, {"role": "user", "content": "KILL"}]
+    killed = asyncio.ensure_future(create(request(kill)))
+    while engine.get_stats()["alive_workers"] == 2:
+        await asyncio.sleep(0.005)
+    (dead,) = [w["rank"] for w in engine.get_stats()["workers"] if not w["alive"]]
+    return stream, killed, dead
+
+
+def test_a_dead_worker_whose_exit_code_comes_late(text_dir, aloop):
+    """Bug (2026-12-23, on an L4, where the test above failed every time): the engine asked for the exit code of a
+    worker as soon as its pipe was found closed (it waited for the sentinel first, which is ready by then). The process
+    could not be reaped yet, so the requests failed without the code and the stats never had it.
+
+    Here the code is there 2.5 s late. Meanwhile the worker gets no request, the other one's answers are read, and what
+    the dead worker was doing waits for the code."""
+    loaded = load(text_config(text_dir, GPUS), "dp_helpers:text_worker")
+    engine = loaded.data_parallel_engine
+    assert run(aloop, engine.start())
+    engine.workers = [Late(p, 2.5) for p in engine.workers]
+    try:
+        conv = [{"role": "user", "content": "A long answer, please."}]
+
+        async def scenario():
+            stream, killed, dead = await kill_the_worker_of(loaded, conv)
+            # the next turn of its conversation: the other worker's, answered before the exit code is there
+            turn = conv + [{"role": "assistant", "content": "Sure."}, {"role": "user", "content": "And now?"}]
+            answer = await loaded.chat_service.create_chat_completion(request(turn))
+            assert answer.choices[0].finish_reason == "length"
+            assert engine.get_stats()["workers"][dead]["exitcode"] is None and not killed.done()
+            with pytest.raises(WorkerError, match="exited with code 3"):
+                await killed
+            with pytest.raises(WorkerError, match="exited with code 3"):
+                async for _ in stream:
+                    pass
+            return dead
+        dead = run(aloop, scenario(), timeout=60)
+        stats = engine.get_stats()
+        assert stats["alive_workers"] == 1 and stats["pending_requests"] == 0
+        assert stats["workers"][dead]["exitcode"] == 3 and stats["workers"][dead]["in_flight"] == 0
+        assert served(engine)[dead] == stats["workers"][dead]["requests"]   # nothing went to it since
+    finally:
+        run(aloop, engine.shutdown())
+    assert not any(p.is_alive() for p in engine.workers)
+
+
+def test_a_dead_worker_whose_exit_code_does_not_come(text_dir, aloop):
+    """Its requests wait for the exit code for ``exit_code_wait`` seconds and no longer; the stats have the code when
+    it is there."""
+    loaded = load(text_config(text_dir, GPUS), "dp_helpers:text_worker")
+    engine = loaded.data_parallel_engine
+    assert run(aloop, engine.start())
+    engine.exit_code_wait = 0.2
+    engine.workers = [Late(p, 3.0) for p in engine.workers]
+    try:
+        async def scenario():
+            stream, killed, dead = await kill_the_worker_of(loaded, [{"role": "user", "content": "A long answer, please."}])
+            with pytest.raises(WorkerError, match=r"PID \d+\) exited before answering"):
+                await killed
+            with pytest.raises(WorkerError, match=r"PID \d+\) exited before answering"):
+                async for _ in stream:
+                    pass
+            assert engine.get_stats()["workers"][dead]["exitcode"] is None
+            return dead
+        dead = run(aloop, scenario(), timeout=60)
+        assert engine.get_stats()["pending_requests"] == 0
+        deadline = time.time() + 20
+        while engine.get_stats()["workers"][dead]["exitcode"] is None:
+            assert time.time() < deadline
+            time.sleep(0.05)
+        assert engine.get_stats()["workers"][dead]["exitcode"] == 3
+    finally:
+        run(aloop, engine.shutdown())
+
+
+def test_a_worker_that_exits_while_it_loads_fails_the_start(text_dir, aloop):
+    loaded = load(text_config(text_dir, GPUS), "dp_helpers:exit_rank_1")
+    engine = loaded.data_parallel_engine
+    assert not run(aloop, engine.start())
+    assert "worker 1" in engine.last_error and "exited with code 5 while loading the model" in engine.last_error
+    assert not any(p.is_alive() for p in engine.workers)
+
+
 def test_a_worker_that_fails_to_load_fails_the_start(text_dir, aloop):
     """Bug (previous engine): a worker whose model failed to load still set its ready event, so the server reported
     every worker ready and requests sent to that worker never returned."""

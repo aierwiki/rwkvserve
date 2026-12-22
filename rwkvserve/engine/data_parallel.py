@@ -20,9 +20,11 @@ Processes and IPC (2026-12-19):
 - Requests: one mp.Queue per worker (its feeder thread keeps large image payloads off the event loop). The request
   objects are sent as they are (pydantic, pickled): every field the client set, including explicit nulls and extra
   fields, reaches the worker's service unchanged.
-- Responses: one pipe per worker, read by one thread that hands them to the event loop. A worker that dies closes its
-  pipe: its in-flight requests fail with an error and it leaves the rotation (on a queue shared by all workers, a
-  worker killed while writing could leave a half-written message or a held lock for everyone).
+- Responses: one pipe per worker, read by one thread that hands them to the event loop (on a queue shared by all
+  workers, a worker killed while writing could leave a half-written message or a held lock for everyone). A worker
+  that dies closes its pipe: it leaves the rotation at once, and its in-flight requests fail with an error that names
+  its exit code. The event loop looks for that code: a process that holds a GPU can be reaped only a little after its
+  pipes are closed.
 - A client that goes away aborts its request in the worker. Workers exit when the parent process dies.
 
 GPU ids are CUDA ordinals of this process (after CUDA_VISIBLE_DEVICES, like ``cuda:N``): each worker sees only its own
@@ -363,6 +365,13 @@ class DataParallelEngine:
     routing with conversation affinity.
     """
 
+    # A worker whose pipe is closed is gone, but its exit code may not be there yet: on Linux a process that holds a
+    # CUDA context can be reaped only when the context is released, after its pipes are closed (30 to 80 ms on an L4,
+    # measured 2026-12-23; its sentinel is ready at once). The code is asked for every ``exit_code_poll`` seconds, by
+    # the event loop; what the worker was doing fails when the code is there, or after ``exit_code_wait`` without it.
+    exit_code_wait = 5.0
+    exit_code_poll = 0.01
+
     def __init__(
         self,
         model_path: str,
@@ -567,7 +576,7 @@ class DataParallelEngine:
                     errors.append(str(future.exception()))
                 elif not self._alive[rank]:
                     errors.append(f"worker {rank} ({self._gpus(rank)}) exited after loading the model "
-                                  f"(exit code {self.workers[rank].exitcode})")
+                                  f"(exit code {await self._exit_code_soon(rank)})")
                 else:
                     self.worker_info[rank] = future.result()
                     print(f"  Worker {rank} ready ({time.time() - t0:.1f}s)")
@@ -637,7 +646,8 @@ class DataParallelEngine:
             return False
 
     def _read_responses(self):
-        """Response thread: every message of every worker, in order, to the event loop; a closed pipe is an exit."""
+        """Response thread: every message of every worker, in order, to the event loop; a closed pipe is an exit.
+        It waits for messages and for nothing else: a worker that is gone must not keep the others' answers waiting."""
         conns = {conn: rank for rank, conn in enumerate(self._conns)}
         while conns and not self._stop_reading:
             for conn in mp_connection.wait(list(conns), timeout=0.2):
@@ -647,7 +657,6 @@ class DataParallelEngine:
                 except (EOFError, OSError):
                     del conns[conn]
                     conn.close()
-                    mp_connection.wait([self.workers[rank].sentinel], timeout=1.0)   # for its exit code
                     if not self._post(self._worker_exited, rank):
                         return
                     continue
@@ -674,11 +683,34 @@ class DataParallelEngine:
         item.queue.put_nowait((message.kind, message.error if message.kind == "error" else message.result))
 
     def _worker_exited(self, rank: int):
+        """The pipe of a worker is closed: it is gone, and gets no request from now on. What it was doing fails when
+        its exit code is there (``_worker_gone``; see ``exit_code_wait``)."""
         if not self._alive[rank]:
             return
         self._alive[rank] = False
+        self._look_for_exit_code(rank, time.monotonic() + self.exit_code_wait)
+
+    def _look_for_exit_code(self, rank: int, deadline: float):
+        code = self._exit_code(rank)
+        if code is None and time.monotonic() < deadline and self._state in ("starting", "running"):
+            self._loop.call_later(self.exit_code_poll, self._look_for_exit_code, rank, deadline)
+        else:
+            self._worker_gone(rank, code)
+
+    def _exit_code(self, rank: int) -> Optional[int]:
+        """The exit code of a worker that is gone; None as long as its process cannot be reaped."""
+        if self._exitcodes[rank] is None and rank < len(self.workers) and not self._alive[rank]:
+            self._exitcodes[rank] = self.workers[rank].exitcode
+        return self._exitcodes[rank]
+
+    async def _exit_code_soon(self, rank: int) -> Optional[int]:
+        deadline = time.monotonic() + self.exit_code_wait
+        while self._exit_code(rank) is None and time.monotonic() < deadline:
+            await asyncio.sleep(self.exit_code_poll)
+        return self._exit_code(rank)
+
+    def _worker_gone(self, rank: int, code: Optional[int]):
         p = self.workers[rank]
-        self._exitcodes[rank] = code = p.exitcode
         reason = (f"Data-parallel worker {rank} ({self._gpus(rank)}, PID {p.pid}) exited"
                   + (f" with code {code}" if code is not None else ""))
         self._fail_ready(rank, reason + " while loading the model")
@@ -859,7 +891,7 @@ class DataParallelEngine:
                 "gpus": list(group),
                 "pid": p.pid if p is not None else None,
                 "alive": self._alive[rank],
-                "exitcode": self._exitcodes[rank],
+                "exitcode": self._exit_code(rank),
                 "in_flight": self._load[rank],
                 "requests": self._served[rank],
                 "seconds_since_last_message": round(now - self._last_seen[rank], 3) if self._last_seen[rank] else None,
