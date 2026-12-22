@@ -600,11 +600,11 @@ class ReaderRunner:
             end = pos + seg
             x = torch.cat([items[j][0][:, pos:end] for j in rows])
             inject = {layer: torch.cat([items[j][2][layer][:, pos:end] for j in rows]) for layer in items[0][2]}
-            mask, mask_any = None, False
+            mask, mask2, mask_any = None, None, False
             if lora is not None:
-                mask = torch.cat([items[j][1][:, pos:end] for j in rows])
+                mask, mask2 = self._split_mask(torch.cat([items[j][1][:, pos:end] for j in rows]))
                 mask_any = any(s < end and s + n > pos for j in rows for s, n in items[j][3])
-            ctx = ImageContext(mask=mask, lora=lora, inject=inject, mask_any=mask_any)
+            ctx = ImageContext(mask=mask, lora=lora, inject=inject, mask_any=mask_any, mask2=mask2, lora2=self._look2_lora)
             with torch.autocast("cuda", enabled=False):
                 _, st = vr.rwkv.forward_from_embeddings_with_state(x, st, img=ctx, logits_to_keep=1)
             pos = end
@@ -630,11 +630,24 @@ class ReaderRunner:
         all image positions."""
         from rwkvserve.models.rwkv7.image_context import ImageContext
         x, mask, inject, spans = self._assemble_parts(keys, embeds, vecs)
-        return x, ImageContext(mask=mask, lora=self.vr.reader.lora, inject=inject, mask_any=bool(spans))
+        mask, mask2 = self._split_mask(mask)
+        return x, ImageContext(mask=mask, lora=self.vr.reader.lora, inject=inject, mask_any=bool(spans), mask2=mask2,
+                               lora2=self._look2_lora)
+
+    @property
+    def _look2_lora(self):
+        """The second look's own LoRA (rwkvtune's Reader.look2_lora), or None: those positions run the original weights."""
+        return getattr(self.vr.reader, "look2_lora", None)
+
+    @staticmethod
+    def _split_mask(mask):
+        """(positions of the first look's LoRA, positions of the second look's or None) of ``_assemble_parts``' mask."""
+        return (mask, None) if mask.dtype == torch.bool else (mask == 1, mask == 2)
 
     def _assemble_parts(self, keys, embeds, vecs):
         """(x [1, T, C], LoRA mask [1, T], inject {layer: [1, T, C]}, LoRA spans [(start, n)]) of a key span; no
-        device sync (``_assemble`` wraps it in an ImageContext)."""
+        device sync (``_assemble`` wraps it in an ImageContext). The mask is bool; with a second-look LoRA it is 1 at
+        the first look's positions and 2 at the second look's (``_split_mask``)."""
         vr, r = self.vr, self.vr.recipe
         dev, dtype = self.device, vr.rwkv.emb.weight.dtype
         pieces, images, run = [], [], []
@@ -669,11 +682,14 @@ class ReaderRunner:
         flush()
         x = torch.cat(pieces)[None]
         T, C = x.shape[1], x.shape[2]
-        mask = torch.zeros(1, T, dtype=torch.bool, device=dev)
+        look2 = self._look2_lora is not None
+        mask = torch.zeros(1, T, dtype=torch.uint8 if look2 else torch.bool, device=dev)
         inject = {layer: torch.zeros(1, T, C, dtype=dtype, device=dev) for layer in vr.reader.state_layers}
         spans = []
         for s, n, n_lora, j in images:
             mask[0, s:s + n_lora] = True
+            if look2:
+                mask[0, s + n_lora:s + n] = 2
             if n_lora > 0:
                 spans.append((s, n_lora))
             for li, layer in enumerate(vr.reader.state_layers):

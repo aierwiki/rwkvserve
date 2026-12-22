@@ -15,14 +15,19 @@ import torch
 
 
 class ImageContext:
-    def __init__(self, mask=None, lora=None, inject=None, collect=False, mask_any=None):
+    def __init__(self, mask=None, lora=None, inject=None, collect=False, mask_any=None, mask2=None, lora2=None):
         """mask: [B, T] bool, positions whose linear maps get the low-rank delta (ignored without ``lora``).
         lora: module with ``delta(name, layer, x)``, ``w0`` / ``a0`` of shape [n_layer, C] and ``scale``
             (``rwkvtune.vision.reader.ImageLoRA``).
         inject: {layer: [B, T, C]} residual additions (zero outside image positions).
         collect: keep every block's output in ``self.hidden``.
-        mask_any: whether ``mask`` has a True position, when the caller knows it (saves a device sync)."""
+        mask_any: whether ``mask`` has a True position, when the caller knows it (saves a device sync).
+        mask2, lora2: a second adapter at its own positions (the reader's second look), computed for those only."""
         self.lora = lora
+        self.lora2, self.at = lora2, None   # at: (rows, positions) of the second adapter
+        if mask2 is not None and lora2 is not None:
+            at = mask2.nonzero(as_tuple=True)
+            self.at = at if at[0].shape[0] else None
         if mask is None or lora is None:
             self.mask = None
         else:
@@ -40,14 +45,19 @@ class ImageContext:
         return m
 
     def linear(self, name, layer, x, y):
-        if self.mask is None:
-            return y
-        return torch.addcmul(y, self.lora.delta(name, layer, x).to(y.dtype), self._mask_as(y.dtype))
+        if self.mask is not None:
+            y = torch.addcmul(y, self.lora.delta(name, layer, x).to(y.dtype), self._mask_as(y.dtype))
+        if self.at is not None:
+            y = y.index_put(self.at, self.lora2.delta(name, layer, x[self.at]).to(y.dtype), accumulate=True)
+        return y
 
     def offset(self, name, layer, pre):
-        if self.mask is None:
-            return pre
-        return torch.addcmul(pre, self.lora.scale * getattr(self.lora, name)[layer].to(pre.dtype), self._mask_as(pre.dtype))
+        if self.mask is not None:
+            pre = torch.addcmul(pre, self.lora.scale * getattr(self.lora, name)[layer].to(pre.dtype), self._mask_as(pre.dtype))
+        if self.at is not None:
+            d = self.lora2.scale * getattr(self.lora2, name)[layer].to(pre.dtype)
+            pre = pre.index_put(self.at, d.expand(self.at[0].shape[0], -1), accumulate=True)
+        return pre
 
     def entry(self, layer, x):
         add = self.inject.get(layer)
