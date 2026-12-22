@@ -145,6 +145,12 @@ def test_trained_rereading_is_the_served_one(models, case, kind, think, question
     assert training_stream(train, idx_r[0, :s + 1].tolist(), train._img_pos[0]) == got
     assert idx_r[0, s:s + m].tolist() == items[0]["target"] == train.target_ids("two", row.get("think"))
     assert train._tgt_masks == [None]   # every target counts, none of the prompt does
+    if think:   # nothing to think (think_open): the same prompt, and a reply that closes the block at once
+        items = train.loss_items([dict(sample, answer="two", think_open=True)])
+        _, _, tgt, lens_r, idx_r = train.assemble(items, embeds_t, vecs_t, pad=False)
+        (s, m), = tgt
+        assert training_stream(train, idx_r[0, :s + 1].tolist(), train._img_pos[0]) == got
+        assert idx_r[0, s + 1:s + m].tolist() == train.tok.encode("</think>") + train.tok.encode("two\n\n")
 
 
 def test_a_later_text_turn_after_a_reread_first_turn(models):
