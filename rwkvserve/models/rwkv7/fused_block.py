@@ -46,8 +46,7 @@ def _wkv_ready(stateful) -> bool:
         (L.load_cuda_operator_inference if stateful else L.load_cuda_operator_train)(N)
         _wkv[stateful] = hasattr(getattr(torch.ops, L.op_namespace('wkv7s' if stateful else 'wind_backstepping', N)),
                                  'forward_bf16' if stateful else 'forward')
-    # RWKV_DEVICE can ask for the portable recurrence in passes without a state (wkv_loader.resolve_wkv_operator)
-    return _wkv[stateful] and (stateful or os.environ.get("RWKV_DEVICE", "auto") in ("auto", "cuda"))
+    return _wkv[stateful]
 
 
 def reduction_order(device):

@@ -136,7 +136,7 @@ class RWKV7TimeMix(nn.Module):
         """The WKV operator for tensors on ``device_type``, resolved once per module (not per layer call).
 
         inference: the stateful (RNN-mode) operator. On CUDA that is always the wkv7s kernel; elsewhere
-        the same choice as ``rwkv7_wkv`` (RWKV_DEVICE, default the PyTorch recurrence)."""
+        the same choice as ``rwkv7_wkv`` (the PyTorch recurrence)."""
         ops = self.__dict__.get('_wkv_ops')
         if ops is None:
             ops = self.__dict__['_wkv_ops'] = {}

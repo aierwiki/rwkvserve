@@ -19,7 +19,7 @@ import sys
 import time
 import threading
 from contextlib import contextmanager
-from typing import Callable, Any
+from typing import Any, Callable, Optional
 from pathlib import Path
 
 
@@ -523,18 +523,29 @@ def load_cuda_operator_block():
 # Unified loading interface
 # ============================================================================
 
-def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_size: int = 64) -> Callable:
+def default_device() -> str:
+    """The device of an operator that is loaded before there are tensors to look at: RWKV_DEVICE, else a GPU if there is
+    one."""
+    chosen = os.environ.get("RWKV_DEVICE", "auto")
+    if chosen != "auto":
+        return chosen
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def load_wkv_operator(device: Optional[str] = None, for_inference: bool = False, head_size: int = 64) -> Callable:
     """
     Load WKV operator (unified entry point).
 
     Args:
-        device: 'cpu' or 'cuda'
+        device: 'cpu', 'cuda' or 'npu' (default: see ``default_device``)
         for_inference: Whether for inference (only matters for CUDA)
         head_size: Attention head size
 
     Returns:
         WKV operator function.
     """
+    device = device or default_device()
     if device in ('cpu', 'npu'):
         # This PyTorch recurrence allocates its output and state on the input device.
         return load_cpu_operator(head_size)
@@ -548,14 +559,10 @@ def load_wkv_operator(device: str = 'cuda', for_inference: bool = False, head_si
 
 
 def resolve_wkv_operator(device_type: str, for_inference: bool, head_size: int = 64) -> Callable:
-    """The operator ``rwkv7_wkv`` uses for tensors on ``device_type`` (honours RWKV_DEVICE). Callers on a
-    hot path resolve it once and keep it."""
-    chosen = os.environ.get("RWKV_DEVICE", "auto")
-    if chosen == "auto":
-        chosen = "cuda" if device_type == "cuda" else "cpu"
-    if device_type == "npu":
-        chosen = "npu"
-    return load_wkv_operator(device=chosen, for_inference=for_inference, head_size=head_size)
+    """The operator ``rwkv7_wkv`` uses for tensors on ``device_type``, which alone selects it: a process may run models on
+    several devices (RWKV_DEVICE used to decide it for all of them). Callers on a hot path resolve it once and keep it."""
+    # "cpu": the PyTorch recurrence, on any other device
+    return load_wkv_operator("cuda" if device_type == "cuda" else "cpu", for_inference, head_size)
 
 
 # ============================================================================
