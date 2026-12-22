@@ -32,7 +32,7 @@ Trained: one image in the first user message, with or without text, and text-onl
 NOT trained yet (served with the same rules, quality unknown): several images in one message (one segment per
 image in order, the reader per image sees the message's joined text), images in a later turn (the prefix goes
 right before that turn's "User:"), system messages ("System: {content}\\n\\n" first), thinking mode (assistant
-marker "\\n\\nAssistant: <think" then the forced ">"; the model has not learned to close its thinking), and the
+marker "\\n\\nAssistant: <think" then the forced ">"; a reply cannot end inside the block: rwkvserve.inference.think_guard), and the
 re-read layout (an image that came before its question is read a second time once the question is known: the tower
 runs once per image, the reader twice, and the image is in the sequence twice; rwkvtune trains it with --reread-frac,
 the same sequence: tests/test_vision_reader_reread_training.py), and the follow-up re-read (an image shared in an

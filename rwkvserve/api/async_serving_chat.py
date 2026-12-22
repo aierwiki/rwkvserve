@@ -8,6 +8,7 @@ Uses RWKVEngine for Continuous Batching, supporting:
 - Stop strings removed from the output, finish_reason "stop" / "length"
 - State Cache: Accelerate similar requests
 - response_format: JSON Schema structured output constraints
+- thinking: a reply whose prompt opens a think block always gets an answer, "thinking_budget" limits the thinking
 
 Subclasses (vision readers) override ``_prepare_prompt`` only; sampling, streaming
 and response assembly are shared.
@@ -15,7 +16,7 @@ and response assembly are shared.
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import AsyncGenerator, List, Optional, Union, Dict, Any, TYPE_CHECKING
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Union, TYPE_CHECKING
 
 from rwkvserve.api.protocol import (
     ChatCompletionRequest,
@@ -34,6 +35,7 @@ from rwkvserve.inference.structured_output import (
     create_enforcer,
     is_structured_output_available,
 )
+from rwkvserve.inference.think_guard import ThinkGuard, ThinkTokens
 
 if TYPE_CHECKING:
     from rwkvserve.inference.state_cache import StateCache
@@ -49,7 +51,8 @@ class PreparedPrompt:
     extra_stop: List[str] = field(default_factory=list)
     stop_token_ids: List[int] = field(default_factory=list)
     # Text the model output implicitly starts with, for the reasoning parser (e.g. "<think>"
-    # when the prompt already opened the think block).
+    # when the prompt already opened the think block). Not empty: the reply is also guarded, so
+    # that it cannot end inside the block without an answer (rwkvserve.inference.think_guard).
     reasoning_prefix: str = ""
 
 
@@ -72,6 +75,7 @@ class AsyncChatCompletionService(ServingEngine):
         self.engine = engine
         self.state_cache = state_cache
         self.reasoning_parser = reasoning_parser
+        self._think_tokens: Dict[Any, ThinkTokens] = {}
 
     async def start(self):
         """Start the background inference loop."""
@@ -107,6 +111,26 @@ class AsyncChatCompletionService(ServingEngine):
         """Chat template -> token ids (raises ValueError for a request that cannot be served)."""
         ids = self.tokenizer.encode(self._messages_to_prompt(request.messages))
         return PreparedPrompt(prompt=ids, prompt_tokens=len(ids))
+
+    def _think_guard(self, request: ChatCompletionRequest, prepared: PreparedPrompt) -> Optional[Callable[[], ThinkGuard]]:
+        """Makes the guard of each sequence of a request whose prompt leaves the think block open; None: no guard.
+
+        The request's "thinking_budget" (at the top level of the body or in ``extra_body``; tokens of thinking after
+        which the block is closed, absent or null: no limit) is a non-negative integer, else ValueError (HTTP 400)."""
+        if not prepared.reasoning_prefix or not getattr(self.tokenizer, "idx2token", None):
+            return None
+        budget = None
+        for source in (request.model_extra or {}, request.extra_body or {}):
+            if source.get("thinking_budget") is not None:
+                budget = source["thinking_budget"]
+                break
+        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
+            raise ValueError(f"thinking_budget must be a non-negative integer, not {budget!r}")
+        key = (tuple(prepared.extra_stop), tuple(prepared.stop_token_ids))
+        if key not in self._think_tokens:
+            self._think_tokens[key] = ThinkTokens(self.tokenizer, prepared.extra_stop,
+                                                  [*prepared.stop_token_ids, self.tokenizer.eos_token_id])
+        return lambda: ThinkGuard(self._think_tokens[key], budget)
 
     async def create_chat_completion(
         self,
@@ -153,6 +177,8 @@ class AsyncChatCompletionService(ServingEngine):
 
         try:
             prepared = await self._prepare_prompt(request)
+            # A JSON enforcer holds the slot: the output is constrained from its first token.
+            think_guard = self._think_guard(request, prepared) if enforcer is None else None
         except ValueError as e:
             return self.create_error_response(message=str(e), error_type="invalid_request_error")
 
@@ -173,6 +199,8 @@ class AsyncChatCompletionService(ServingEngine):
         seq_ids = [f"{request_id}-{i}" if n > 1 else request_id for i in range(n)]
         try:
             for seq_id in seq_ids:
+                if think_guard is not None:   # one per sequence: it follows its text
+                    sampling_params = {**sampling_params, "enforcer": think_guard()}
                 await self.engine.add_request(seq_id, prepared.prompt, sampling_params,
                                               output_queue=queue, **prepared.engine_kwargs)
         except ValueError as e:

@@ -54,7 +54,7 @@ from rwkvserve.inference.vision_reader import STOP, followup_setting, strip_sett
 
 
 def wants_thinking(request) -> bool:
-    """Thinking mode (untrained for image inputs): ``chat_template_kwargs: {"enable_thinking": true}``."""
+    """Thinking mode: ``chat_template_kwargs: {"enable_thinking": true}``."""
     for source in (request.model_extra or {}, request.extra_body or {}):
         kwargs = source.get("chat_template_kwargs") or {}
         if isinstance(kwargs, dict) and kwargs.get("enable_thinking"):

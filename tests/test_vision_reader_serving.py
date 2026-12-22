@@ -440,12 +440,22 @@ def test_api_thinking_mode_and_reasoning_parser(chain):
     marker = vr.tok.encode("\n\nAssistant: <think")
     assert plain[-9:] == list(vr.ids_asst) + [63] and think[-len(marker) - 1:] == marker + [63]
     with app_client(runner, reasoning_parser=ReasoningParserManager.get_parser("deepseek_r1")) as client:
-        body = chat(client, [{"role": "user", "content": "Think"}], max_tokens=32,
-                    chat_template_kwargs={"enable_thinking": True})
-        message = body["choices"][0]["message"]
-        assert message["reasoning_content"] == CHAIN_TEXT and message["content"] is None   # never closed
-        chunks = stream(client, [{"role": "user", "content": "Think"}], chat_template_kwargs={"enable_thinking": True})
-        assert "".join(c["choices"][0]["delta"].get("reasoning_content") or "" for c in chunks) == CHAIN_TEXT
+        # This model ends its turn inside the block: the server closes it there, and the model (whose text after any
+        # ">" is the same) goes on with its answer (rwkvserve.inference.think_guard).
+        on = {"chat_template_kwargs": {"enable_thinking": True}}
+        body = chat(client, [{"role": "user", "content": "Think"}], max_tokens=64, n=2, **on)
+        for choice in body["choices"]:
+            assert choice["message"]["reasoning_content"] == CHAIN_TEXT and choice["finish_reason"] == "stop"
+            assert choice["message"]["content"] == CHAIN_TEXT
+        chunks = stream(client, [{"role": "user", "content": "Think"}], max_tokens=64, **on)
+        for part in ("reasoning_content", "content"):
+            assert "".join(c["choices"][0]["delta"].get(part) or "" for c in chunks) == CHAIN_TEXT
+        for n, thinking in ((0, None), (1, "Hello")):
+            message = chat(client, [{"role": "user", "content": "Think"}], max_tokens=64, thinking_budget=n, **on)["choices"][0]["message"]
+            assert (message["reasoning_content"] or None) == thinking and message["content"] == CHAIN_TEXT
+        response = client.post(CHAT, json={"model": "reader", "messages": [{"role": "user", "content": "Think"}],
+                                           "thinking_budget": -1, **on})
+        assert response.status_code == 400 and "thinking_budget" in response.text
         body = chat(client, [{"role": "user", "content": "Direct"}], max_tokens=32)
         assert body["choices"][0]["message"]["content"] == CHAIN_TEXT
 

@@ -138,6 +138,8 @@ rwkvserve \
 
 When enabled, `<think>...</think>` content in model output is automatically extracted into the `reasoning_content` field, consistent with vLLM's reasoning output.
 
+A reply whose prompt opens the think block always gets an answer: a model that is about to end its turn inside the block gets the closing tag instead and goes on with its answer (replies that close the block themselves are unchanged). `"thinking_budget": N` in the request body (or `extra_body`) also closes the block after N tokens of thinking, `0` at once.
+
 ### 4. Call with OpenAI SDK
 
 ```python
@@ -232,7 +234,7 @@ Directories exported by `python -m rwkvtune.vision.reader.export` (frozen offici
 
 Concurrent requests share their image prefills: the requests waiting at a moment are prefilled as one batch (one tower call, the reader passes in a few groups of similar length, the final RWKV pass over common-length segments so every state ends exactly at its own prompt) in a worker thread, on its own CUDA stream so it overlaps the engine's decoding. `RWKVSERVE_READER_BATCH=0` returns to one prefill at a time, `RWKVSERVE_READER_STREAM=0` keeps the batches on the default stream. `benchmarks/decode_bench.py --reader DIR --images FILE.parquet` measures requests/s and latency at several concurrency levels through the API.
 
-Trained: one image in the first user message (text before the image: the reader sees the question; image first: it does not), text-only later turns. Served but **not trained yet**: several images in one message, images in later turns, system messages, and thinking mode (`"chat_template_kwargs": {"enable_thinking": true}`; the model has not learned to close its thinking). Direct answers are the default.
+Trained: one image in the first user message (text before the image: the reader sees the question; image first: it does not), text-only later turns. Several images in one message, images in later turns, system messages and thinking mode (`"chat_template_kwargs": {"enable_thinking": true}`) are served too; how well they work depends on what the checkpoint was trained with. Direct answers are the default.
 
 Re-reading images (prompt layouts of the reader chat; server settings, overridable per request):
 
