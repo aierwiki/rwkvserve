@@ -55,7 +55,8 @@ class VisionRunner:
                 if not isinstance(decoder.get_submodule(name), torch.nn.Linear):
                     raise ValueError(f"Unexpected LoRA target in the RWKV7 decoder: {name}")
                 decoder.set_submodule(name, module)
-        torch.nn.Module.load_state_dict(decoder, model.rwkv.state_dict(), strict=True, assign=True)
+        # the model's own load_state_dict: a model whose embedding is normalized already has no first LayerNorm
+        decoder.load_state_dict(model.rwkv.state_dict(), strict=True, assign=True)
         self.decoder = decoder.eval()
 
     def encode_images(self, images):

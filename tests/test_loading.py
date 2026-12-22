@@ -146,15 +146,30 @@ def test_the_other_ways_weights_are_stored(tmp_path, model, options):
     normalized = {k: v for k, v in state.items() if '.ln0.' not in k}
     flat = {k: v.flatten() if k.endswith('.r_k') else v for k, v in state.items()}
     more = {**state, **{f'blocks.0.att.v{i}': torch.zeros(2, 2) for i in range(3)}}
-    initial = RWKV7Model(RWKVConfig(**CONFIG)).state_dict()
     for i, (kind, stored, skips) in enumerate((('pth', normalized, True), ('pth', flat, False), ('pth', more, False),
                                                ('official', normalized, True), ('official', more, False))):
         folder = tmp_path / str(i)
         folder.mkdir()
         m = AutoModel.from_pretrained(store(folder, model, kind, stored), strict=True, **options)
         assert m.blocks[0].skip_ln0 is skips and m._emb_preprocessed is skips
-        unused = {k: v for k, v in initial.items() if skips and '.ln0.' in k}
-        assert same(m, {**state, **unused}, torch.float32)
+        assert same(m, normalized if skips else state, torch.float32)   # no first LayerNorm that is not used
+
+
+@pytest.mark.parametrize('fmt', FORMATS)
+def test_a_model_with_a_normalized_embedding_is_saved_as_one(tmp_path, model, fmt):
+    """It kept the first LayerNorm it does not use, and saved its tensors: read back, it applied that LayerNorm."""
+    state = model.state_dict()
+    normalized = {k: v for k, v in state.items() if '.ln0.' not in k}
+    a = RWKV7Model(model.config).eval()
+    a.load_state_dict(normalized)
+    assert same(a, normalized, torch.float32) and not any('ln0' in name for name, _ in a.named_parameters())
+    AutoModel.save_pretrained(a, str(tmp_path), save_format=fmt)
+    b = AutoModel.from_pretrained(str(tmp_path)).eval()
+    x = torch.arange(16).view(1, 16)
+    with torch.no_grad():
+        assert b.blocks[0].skip_ln0 and same(b, normalized, torch.float32) and torch.equal(a(x), b(x))
+        b.load_state_dict(state)   # whole weights that have the LayerNorm bring it back
+        assert not b.blocks[0].skip_ln0 and same(b, state, torch.float32) and not torch.equal(a(x), b(x))
 
 
 @pytest.mark.parametrize('options', OPTIONS)
@@ -228,3 +243,27 @@ def test_onto_a_gpu(tmp_path, model, fmt, dtype, options):
     m = AutoModel.from_pretrained(str(path), device='cuda', dtype=dtype, **options)
     assert all(p.is_cuda for p in m.parameters())
     assert same(m.cpu(), model.state_dict(), DTYPES[dtype])
+
+
+@pytest.mark.parametrize('normalized', [False, True])
+def test_the_decoder_of_the_older_vision_path_is_the_model_it_copies(normalized):
+    """It took the tensors with the plain loader of a module, which knows nothing of an embedding that is normalized
+    already: the decoder applied the first LayerNorm to it."""
+    import types
+    Trained = pytest.importorskip('rwkvtune.models.rwkv7.model').RWKV7Model
+    from rwkvtune.models.configuration import RWKVConfig as TrainedConfig
+    from rwkvserve.inference.vision import VisionRunner
+    torch.manual_seed(5)
+    source = Trained(TrainedConfig(**CONFIG)).eval()
+    with torch.no_grad():
+        for p in source.parameters():
+            p.normal_(std=0.2)
+    if normalized:
+        state = {k: v for k, v in source.state_dict().items() if '.ln0.' not in k}
+        source = Trained(source.config).eval()
+        source.load_state_dict(state)
+    runner = VisionRunner(types.SimpleNamespace(rwkv=source), None, None, {}, torch.device('cpu'), [])
+    x = torch.arange(16).view(1, 16)
+    with torch.no_grad():
+        assert runner.decoder.blocks[0].skip_ln0 is normalized
+        assert torch.allclose(runner.decoder(x), source(x), atol=1e-5)
