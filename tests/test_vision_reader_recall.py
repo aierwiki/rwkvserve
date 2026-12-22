@@ -4,7 +4,8 @@ mark as the answer's place come once more before the second look), served: the s
 - the header's position count is what is read, blind readings without recalled cells;
 - the runner's prefill is the reader's own, one at a time and in a batch; the engine's greedy answer is rwkvtune's;
 - a follow-up and an image-first message (read twice: blind, then with the question) count and read alike;
-- an exported directory brings the head that chooses the cells.
+- an exported directory brings the head that chooses the cells;
+- the same for a recipe that marks those cells where they stand instead (``ReaderRecipe.mark_places``): no position more.
 
 Run: PYTHONPATH=<rwkvserve>:<rwkvtune> python -m pytest tests/test_vision_reader_recall.py
 """
@@ -41,6 +42,18 @@ def recall(rand):  # noqa: F811
     return VisionReaderRWKV(rand.rwkv, rand.tower, rand.tok, reader, recipe).eval().requires_grad_(False)
 
 
+@pytest.fixture(scope="module")
+def marked(rand, recall):  # noqa: F811
+    """The same head, its cells marked where they stand."""
+    reader = copy.deepcopy(recall.reader)
+    vectors = reader.enable_marks(C)
+    with torch.no_grad():
+        vectors.normal_(std=0.5, generator=torch.Generator().manual_seed(6))
+        reader.places.w.mul_(4)
+    recipe = dataclasses.replace(rand.recipe, mark_places=True)
+    return VisionReaderRWKV(rand.rwkv, rand.tower, rand.tok, reader, recipe).eval().requires_grad_(False)
+
+
 def asked(*parts):
     return ChatMessage(role="user", content=[image_part(p) if p.startswith("data:") else text_part(p) for p in parts])
 
@@ -63,14 +76,17 @@ def test_header_prediction_with_recalled_cells(rand, recall, size):  # noqa: F81
         assert runner.job_size(PrefillJob(rendered, 0, None, end=len(rendered.keys)))[1] == x.shape[1]
 
 
-def test_prefill_and_answers_are_the_readers(recall):
-    serving.test_runner_prefill_equals_reader_prefill(recall, "qiq")
+@pytest.mark.parametrize("how", ["recall", "marked"])
+def test_prefill_and_answers_are_the_readers(how, request):
+    model = request.getfixturevalue(how)
+    serving.test_runner_prefill_equals_reader_prefill(model, "qiq")
     for fmt in ("qiq", "image_first"):
-        serving.test_engine_greedy_matches_reader_generate(recall, fmt)
+        serving.test_engine_greedy_matches_reader_generate(model, fmt)
 
 
-def test_the_recall_changes_the_reading_and_a_batch_does_not(rand, recall):  # noqa: F811
-    runner = ReaderRunner(recall)
+@pytest.mark.parametrize("how", ["recall", "marked"])
+def test_it_changes_the_reading_and_a_batch_does_not(rand, how, request):  # noqa: F811
+    runner = ReaderRunner(request.getfixturevalue(how))
     messages = [[asked("What is it?", IMG_A)], [asked("Where is the red box?", IMG_B)], [asked(IMG_A, "And here?")],
                 [asked("What is it?", IMG_A), ChatMessage(role="assistant", content="A box"), asked("Its colour?")]]
     jobs = lambda: [PrefillJob(runner.render(m), 0, None) for m in messages]
@@ -89,6 +105,24 @@ def test_a_message_read_twice(recall):
     (a, b), (x, *_) = prefill_recording(runner, rendered)
     first, second = runner.image_positions((64, 48), blind=True)
     assert (a.shape[0], b.shape[0]) == (first + second, first + min(N, first // 4) + second) and rendered.positions == x.shape[1]
+
+
+def test_marks_take_no_position(rand, marked):  # noqa: F811
+    plain, runner = ReaderRunner(rand), ReaderRunner(marked)
+    for size in SIZES:
+        assert runner.image_positions(size) == plain.image_positions(size)
+    a, b = (prefill_recording(r, r.render([asked("What is it?", IMG_A)]))[0][0] for r in (plain, runner))
+    n = a.shape[0] - a.k2
+    changed = (a[:n] != b[:n]).any(1)
+    assert a.shape == b.shape and 0 < int(changed.sum()) < n and torch.equal(a[n:], b[n:])
+
+
+def test_an_exported_directory_brings_the_marks(marked, tmp_path):
+    from rwkvtune.vision.reader import export
+    sd = {k: v.float().contiguous() for k, v in marked.reader.state_dict().items()}
+    reader = export.build_reader(export.reader_config(sd, L, C, D_VIS), marked.reader.state_layers)
+    reader.load_state_dict(sd, strict=True)
+    assert torch.equal(reader.marks, sd["marks"]) and reader.places.at == (2,)
 
 
 def test_an_exported_directory_brings_the_head(recall, tmp_path):
