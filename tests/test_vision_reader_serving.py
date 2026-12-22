@@ -271,7 +271,7 @@ def test_runner_prefill_equals_reader_prefill(rand, fmt):
         embeds, vecs = reference_read(vr, IMG_A, clean_question(q), fmt == "image_first")
         assert embeds.shape[0] == K + K2
         _, ref = vr.prefill({"question": q, "has_image": True, "fmt": fmt}, embeds, vecs)
-    assert max_diff(ours, ref) <= 1e-5
+    assert rel_diff(ours, ref) <= 2e-6
 
     # the image matters
     other = runner.prefill(runner.render([ChatMessage(role="user", content=[text_part(q), image_part(IMG_B)])]))

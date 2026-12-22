@@ -217,7 +217,8 @@ def test_one_prefill_group_of_several_multi_image_requests(pair):
     assert len(grouped) == len(jobs)
     for a, b in zip(grouped, single):
         assert rel_diff(a, b) <= 2e-6
-    assert max_diff(grouped[0], grouped[3]) == 0      # the repeat
+    assert rel_diff(grouped[0], grouped[3]) <= 2e-6  # the repeat (read again: the images of a pass share its matrix
+    # products, so the last bits of an image depend on its place among them)
     assert max_diff(grouped[0], grouped[4]) > 1e-3    # image order matters
     again = runner.prefill_group(jobs)                # the same group again: the same states, bit for bit
     assert all(max_diff(a, b) == 0 for a, b in zip(again, grouped))
