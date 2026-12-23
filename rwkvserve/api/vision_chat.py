@@ -65,8 +65,29 @@ def upright(image):
     return image if turn is None else image.transpose(turn)
 
 
+def shown_rgb(image):
+    """The picture as it is shown (``upright``), in RGB: its clear parts get a ground.
+
+    Dropping the alpha channel leaves whatever colour is stored under the clear parts, mostly black: the black writing of
+    a diagram saved without a background is gone. White is the ground, or black when little is drawn and what is drawn
+    is so light that it would be gone on white (a white logo). Pictures without clear parts are converted as ever."""
+    from PIL import Image, ImageStat
+
+    image = upright(image)
+    if image.mode not in ("RGBA", "LA", "PA", "RGBa", "La") and "transparency" not in image.info:
+        return image.convert("RGB")
+    image = image.convert("RGBA")
+    alpha = image.getchannel("A")
+    if alpha.getextrema()[0] == 255:
+        return image.convert("RGB")
+    drawn = alpha.point(lambda a: 255 if a >= 128 else 0)
+    cover = ImageStat.Stat(drawn).mean[0] / 255
+    light = 0 < cover < 0.5 and ImageStat.Stat(image.convert("L"), drawn).mean[0] > 200
+    return Image.alpha_composite(Image.new("RGBA", image.size, "black" if light else "white"), image).convert("RGB")
+
+
 def decode_image(url):
-    """The picture of an inline data URL as it is shown (``upright``), in RGB."""
+    """The picture of an inline data URL as it is shown (``shown_rgb``)."""
     from PIL import Image, UnidentifiedImageError
 
     prefix, _, data = url.partition(",")
@@ -79,7 +100,7 @@ def decode_image(url):
         with Image.open(BytesIO(payload)) as image:
             if image.format != IMAGE_TYPES[prefix] or image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ValueError("Image format or dimensions do not match the accepted limits")
-            return upright(image).convert("RGB")
+            return shown_rgb(image)
     except (binascii.Error, UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
         raise ValueError("Invalid inline image") from error
 

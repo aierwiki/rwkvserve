@@ -5,7 +5,9 @@
   EXIF orientation says (``vision_chat.upright``), and the reader counts its positions with the size as it is shown.
 - The first request after the server started waited about a minute and a half: CUDA kernels built on first use (the
   vision tower's rotary embedding, the RWKV pass over an image segment). The loader now reads one small picture before
-  the server takes requests (``ReaderRunner.warm_up``, on GPUs)."""
+  the server takes requests (``ReaderRunner.warm_up``, on GPUs).
+- A diagram saved without a background came out black on black: the alpha channel was dropped, and the colour stored
+  under the clear parts is black. Clear parts now get a white ground (``shown_rgb``)."""
 import base64
 import warnings
 from io import BytesIO
@@ -18,7 +20,7 @@ from PIL import Image, ImageOps
 from rwkvserve.api.api_server import create_app
 from rwkvserve.api.model_manager import ModelConfig, ModelManager
 from rwkvserve.api.protocol import ChatMessage
-from rwkvserve.api.vision_chat import decode_image, orientation, shown_size
+from rwkvserve.api.vision_chat import decode_image, orientation, shown_rgb, shown_size
 from rwkvserve.inference.vision_reader import ReaderRunner, warm_up_messages
 
 from test_vision_reader_boundary import exported, models, weights  # noqa: F401
@@ -286,3 +288,35 @@ def test_a_prefill_of_many_images_goes_in_pieces(rand):
     for la, lb in zip(a, b):
         for k in la:
             assert (la[k] - lb[k]).norm() <= 1e-5 * lb[k].norm() + 1e-7
+
+
+def see_through(ink, share=0.2, mode="RGBA", under=(0, 0, 0)):
+    """A drawing (a bar of colour ink over a share of the width) saved without a background."""
+    image = Image.new("RGBA", (50, 20), under + (0,))
+    image.paste(ink + (255,), (0, 0, int(50 * share), 20))
+    return image.convert(mode) if mode != "RGBA" else image
+
+
+@pytest.mark.parametrize("ink, share, ground", [
+    ((0, 0, 0), 0.2, (255, 255, 255)),            # black writing: was black on black
+    ((200, 30, 30), 0.2, (255, 255, 255)),
+    ((250, 250, 250), 0.2, (0, 0, 0)),            # a white logo would be gone on white
+    ((250, 250, 250), 0.9, (255, 255, 255)),      # a light page with clear corners
+])
+def test_clear_parts_get_a_ground(ink, share, ground):
+    shown = decode_image(url_of(see_through(ink, share)))
+    assert shown.mode == "RGB" and shown.getpixel((1, 5)) == ink and shown.getpixel((48, 5)) == ground
+
+
+def test_a_picture_without_clear_parts_is_converted_as_ever():
+    noise = Image.effect_noise((40, 30), 80)
+    opaque = noise.convert("RGBA")
+    for image in (noise, noise.convert("RGB"), opaque, noise.convert("P"), noise.convert("CMYK")):
+        assert shown_rgb(image).tobytes() == image.convert("RGB").tobytes()
+    palette = Image.new("P", (10, 10), 0)
+    palette.putpalette([0, 0, 0, 255, 0, 0])
+    palette.paste(1, (0, 0, 3, 10))
+    palette.info["transparency"] = 0
+    shown = shown_rgb(palette)
+    assert shown.getpixel((1, 1)) == (255, 0, 0) and shown.getpixel((8, 1)) == (255, 255, 255)
+    assert shown_rgb(Image.new("RGBA", (8, 8), (0, 0, 0, 0))).getpixel((0, 0)) == (255, 255, 255)
