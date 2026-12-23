@@ -396,7 +396,7 @@ class DataParallelEngine:
         pp_layers: Optional[List[int]] = None,
         worker_threads: Optional[int] = None,
         reader_reread: bool = True,
-        reader_reread_followup: str = "last",
+        reader_reread_followup: Union[str, int] = "last",
         reader_max_images: int = 64,
     ):
         """engine_options: extra RWKVEngine arguments (e.g. cuda_graph, cuda_graph_sizes). device: "cuda" (one GPU

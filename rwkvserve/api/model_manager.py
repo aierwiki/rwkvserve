@@ -74,10 +74,10 @@ class ModelConfig:
     # which a request can override with its "reread" / "reread_followup" fields. reader_reread: an image-first
     # message reads its images again after its text, with the text (default on: readers trained with rwkvtune
     # --reread-frac gain from it). reader_reread_followup: a later question without images of its own re-reads the
-    # conversation's images with that question: "last" (the latest user message with images), "all" (every distinct
-    # one) or "off". Other models ignore both.
+    # conversation's images with that question: "last" (the latest user message with images), a number (the most
+    # recent distinct ones), "all" (every distinct one) or "off". Other models ignore both.
     reader_reread: bool = True
-    reader_reread_followup: str = "last"
+    reader_reread_followup: Union[str, int] = "last"
     # The image readings a conversation may have (its images, and the follow-up and same-message re-reads); a request
     # above it gets a 400 that says so. The RWKV state has a fixed size and earlier turns come from the State Cache,
     # and a prefill puts at most ReaderRunner.batch_images images through the tower at once, so a long conversation
@@ -589,7 +589,7 @@ class ModelManager:
             device: cuda:1
           - name: reader
             path: /path/to/reader_export
-            reader_reread_followup: last   # vision readers: off / last / all (default last)
+            reader_reread_followup: last   # vision readers: off / last / all / a number of images (default last)
             reader_reread: true            # vision readers (default true; false: read image-first once)
             reader_max_images: 64          # vision readers: image readings per conversation (default 64)
 

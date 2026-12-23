@@ -258,10 +258,10 @@ Reasoning 参数:
   --reasoning-parser NAME     解析器名称（默认: deepseek_r1）
 
 视觉读图器参数（rwkv7_vision_reader）:
-  --reader-reread-followup {off,last,all}
-                              后面某轮只有文字、没有自己的图时，带着这个问题把对话里的图再读一遍（默认 last：
-                              最近一条带图用户消息的图；all：之前出现过的每张图；off：不重读）；
-                              请求里的 "reread_followup" 可覆盖
+  --reader-reread-followup {off,last,all,N}
+                              当前的问题没有自己的图时，带着它把对话里的图再读一遍（默认 last：最近一条带图
+                              用户消息的图；N：最近 N 张不同的图；all：之前出现过的每张图；off：不重读）。
+                              已经答过的追问在历史里只留文字；请求里的 "reread_followup" 可覆盖
   --reader-reread / --no-reader-reread
                               图在文字前的消息，读完文字后再带着文字把图读一遍（默认开：用 --reread-frac
                               训过的读图器明显受益，每张 1344x1344 的图多约 1.9k 个位置；--no-reader-reread

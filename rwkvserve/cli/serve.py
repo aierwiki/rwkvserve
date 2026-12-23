@@ -169,6 +169,15 @@ def parse_pp_layers(text: Optional[str]) -> Optional[List[int]]:
     return [int(x) for x in text.split(",") if x.strip()]
 
 
+def _followup_setting(text: str):
+    """--reader-reread-followup: a name or a number of images (``vision_reader.followup_setting``)."""
+    from rwkvserve.inference.vision_reader import followup_setting
+    try:
+        return followup_setting(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def main():
     """Entry point for rwkvserve command (multi-model support)."""
     parser = argparse.ArgumentParser(
@@ -347,12 +356,12 @@ Use --pp N to split each model's layers across N GPUs in one process:
     reader_group = parser.add_argument_group("Vision reader arguments (rwkv7_vision_reader checkpoints)")
     reader_group.add_argument(
         "--reader-reread-followup",
-        type=str,
+        type=_followup_setting,
         default=None,
-        choices=["off", "last", "all"],
+        metavar="{off,last,all,N}",
         help="A later question without images of its own re-reads the conversation's images with that question: "
-             "those of the latest user message with images (last, the default), every distinct one (all), or none "
-             "(off). Costs a reader pass and the image's positions (~1.9k for 1344x1344) per image per follow-up "
+             "those of the latest user message with images (last, the default), the N most recent distinct ones "
+             "(a number), every distinct one (all), or none (off). Costs a reader pass and the image's positions (~1.9k for 1344x1344) per image per follow-up "
              "turn; recovered the whole follow-up loss untrained (MMBench 66.5 -> 71.0). A request's "
              "\"reread_followup\" overrides it. Also the YAML key reader_reread_followup",
     )

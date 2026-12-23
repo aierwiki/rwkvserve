@@ -1,8 +1,8 @@
 """The follow-up re-read (``ReaderRunner.render(reread_followup=...)``, 2026-12-21), CPU, fp32.
 
-An image shared in an earlier turn was read with that turn's text (or blind). With ``reread_followup`` a later user
-message that has text and no images of its own is laid out as the question-first message that brings those images
-after its text, so the reader reads them once more, this time with the new question:
+An image shared in an earlier turn was read with that turn's text (or blind). With ``reread_followup`` the question to
+be answered (the last message), when it has text and no images of its own, is laid out as the question-first message that
+brings those images after its text, so the reader reads them once more, this time with the new question:
 
   ... earlier turns, as before ... [prefix] "User: {q}" (segment, read with q)... "\\n{q}" "\\n\\nAssistant: ..."
 
@@ -14,9 +14,11 @@ rendered and prefilled:
   learned boundary vectors, thinking on, several images (one twice), question_after off, and after a first turn in
   each layout (question first, image first, image first re-read); = the conversation whose follow-up message carries
   the images after its text;
-- which images: the most recent user message that had images ("last", = True), or every distinct earlier image
-  ("all"); every follow-up question of a conversation (the rendering of a conversation starts with that of its
-  earlier turns); the image limit (the most recent images that fit; none: the turn is text, no error);
+- which images: the most recent user message that had images ("last", = True), the N most recent distinct ones, or every
+  distinct earlier image ("all"); only the question being asked (since 2026-12-24: before, every follow-up question of a
+  conversation kept its re-readings, and after some 60 of them nothing was read again), the ones before it as the text
+  they are; ``lasting``, up to where the next prompt of the conversation is this one; the image limit (the most recent
+  images that fit; none: the turn is text, no error);
 - the prefill: the tower runs once per distinct image, the reader once per (image, question); the follow-up readings
   = the trainer's ``read_images`` with the new question; the state = the earlier turns prefilled, then the
   question-first message continued from that state; continuing from a cached state of the earlier turns gives the
@@ -122,9 +124,10 @@ def test_followup_turn_is_the_question_first_message_with_those_images(readers, 
     P = vr.reader.prefix.shape[0]
     assert got.positions - before.positions == P + again + (len(vr.tok.encode("\n" + cq)) if question_after else 0)
 
-    # = the conversation in which the follow-up message brings the images after its text (rendered as always)
+    # = the conversation in which the follow-up message brings the images after its text (rendered as always), but the
+    # next prompt repeats only what is before it
     brought = msgs[:2] + [msg("user", [text_part(Q2)] + [image_part(u) for u in urls])]
-    assert got == runner.render(brought, think, reread)
+    assert got.lasting == cut and dataclasses.replace(got, lasting=0) == runner.render(brought, think, reread)
     assert runner.render(msgs, think, reread, reread_followup="last") == got
     if kind == "plain":   # as text
         text = vr.tok.decode([k for k in got.keys[cut:] if isinstance(k, int)])
@@ -140,35 +143,47 @@ def readings(rendered):
     return [(r.url, r.question, r.blind) for r in rendered.images]
 
 
-def test_which_images_and_every_followup(readers):
+def lasts(rendered):
+    """What the conversation's next prompt starts with."""
+    return rendered.keys[:rendered.lasting] if rendered.lasting else rendered.keys
+
+
+def test_which_images_and_which_question(readers):
     runner = ReaderRunner(readers["boundary"])
     a, b, c = image_part(IMG_A), image_part(IMG_B), image_part(IMG_C)
     conv = [user(a, text_part("Q1")), msg("assistant", "x"), user(text_part("Q2"), b, c), msg("assistant", "y"),
             msg("user", "Q3"), msg("assistant", "z"), user(text_part("  "), text_part("Q4"))]
+    sent = [(IMG_A, "", True), (IMG_B, "Q2", False), (IMG_C, "Q2", False)]
     last = runner.render(conv, reread_followup="last")
-    assert readings(last) == [(IMG_A, "", True), (IMG_B, "Q2", False), (IMG_C, "Q2", False),
-                              (IMG_B, "Q3", False), (IMG_C, "Q3", False), (IMG_B, "Q4", False), (IMG_C, "Q4", False)]
+    assert readings(last) == sent + [(IMG_B, "Q4", False), (IMG_C, "Q4", False)]
     assert runner.render(conv, reread_followup=True) == last
     every = runner.render(conv, reread_followup="all")
-    assert readings(every)[3:] == [(IMG_A, "Q3", False), (IMG_B, "Q3", False), (IMG_C, "Q3", False),
-                                   (IMG_A, "Q4", False), (IMG_B, "Q4", False), (IMG_C, "Q4", False)]
+    assert readings(every) == sent + [(u, "Q4", False) for u in (IMG_A, IMG_B, IMG_C)]
+    # the N most recent ones; as many as there are
+    for n, urls in ((1, [IMG_C]), (2, [IMG_B, IMG_C]), (3, [IMG_A, IMG_B, IMG_C]), (8, [IMG_A, IMG_B, IMG_C])):
+        assert readings(runner.render(conv, reread_followup=n))[3:] == [(u, "Q4", False) for u in urls]
     # 'all': every distinct image once, in order of first appearance; 'last': that message's images as they came
     dup = [user(a, b, text_part("Q1")), msg("assistant", "x"), user(text_part("Q2"), b, c, b), msg("assistant", "y"),
            msg("user", "Q3")]
-    assert [u for u, q, _ in readings(runner.render(dup, reread_followup="all")) if q == "Q3"] == [IMG_A, IMG_B, IMG_C]
-    assert [u for u, q, _ in readings(runner.render(dup, reread_followup="last")) if q == "Q3"] == [IMG_B, IMG_C, IMG_B]
+    again = lambda mode: [u for u, q, _ in readings(runner.render(dup, reread_followup=mode)) if q == "Q3"]   # noqa: E731
+    assert again("all") == [IMG_A, IMG_B, IMG_C] and again("last") == [IMG_B, IMG_C, IMG_B] and again(2) == [IMG_B, IMG_C]
 
-    # the rendering of a conversation starts with that of its earlier turns (a State Cache prefix), for every turn
-    for mode in ("last", "all"):
+    # the questions that were asked before stand as text: the rendering up to the last message is the one without the
+    # option, and that of the next prompt of the conversation (a State Cache prefix), for every turn
+    plain = runner.render(conv)
+    for mode in ("last", 2, "all"):
         whole = runner.render(conv, reread_followup=mode)
+        assert 0 < whole.lasting < len(whole.keys) and whole.keys[:whole.lasting] == plain.keys[:whole.lasting]
         for k in (1, 3, 5):
             part = runner.render(conv[:k], reread_followup=mode)
-            assert whole.keys[:len(part.keys)] == part.keys and whole.images[:len(part.images)] == part.images
+            assert (part.lasting > 0) == (k == 5)   # only a question without images reads earlier ones again
+            assert whole.keys[:len(lasts(part))] == lasts(part)
+        assert runner.render(conv[:5], reread_followup=mode).keys != whole.keys[:len(part.keys)]   # not with its re-reading
     # nothing to re-read yet, a new image message, an empty follow-up: as before
     early = [msg("user", "Hi"), msg("assistant", "Hello."), user(text_part("Q"), a), msg("assistant", "x"),
              user(b, text_part("And this?"))]
     assert runner.render(early, reread_followup="all") == runner.render(early)
-    for bad in ("both", 2, "Last", [True]):
+    for bad in ("both", 0, -1, 1.5, "Last", [True]):
         with pytest.raises(ValueError, match="reread_followup"):
             runner.render(early, reread_followup=bad)
     with pytest.raises(ValueError, match="nonempty user message"):
@@ -178,33 +193,41 @@ def test_which_images_and_every_followup(readers):
     assert readings(runner.render(merged, reread_followup="last")) == [(IMG_A, "", True), (IMG_A, "Q2", False)]
 
 
-def test_the_image_limit(readers):
-    """16 image segments a conversation: a follow-up question re-reads the most recent images that fit, or none
-    (its turn is then text, as without the option); it never fails. A later message with images of its own keeps
-    their room: the follow-ups before it re-read only what is left (until 2026-12-23 it counted every reading before
-    it, and a conversation whose follow-ups had used the room failed at its next image, and at every message after).
-    The limit is the server's (reader_max_images, default 64): 16 here."""
+def test_a_long_conversation_about_one_image(readers):
+    """Every question is asked with the image, however many came before (2026-12-24: the re-readings of the answered ones
+    stayed in the conversation and counted, so from the 64th question on the image was not read again, silently)."""
     runner = ReaderRunner(readers["plain"])
-    runner.max_images = 16
-    a = image_part(IMG_A)
-    conv = [user(text_part("Q0"), a)]
-    for t in range(1, 17):
+    conv = [user(text_part("Q0"), image_part(IMG_A))]
+    for t in range(1, 101):
         conv += [msg("assistant", "x"), msg("user", f"Q{t}")]
-    got = runner.render(conv, reread_followup="last")
-    assert len(got.images) == 16 and [r.question for r in got.images] == [f"Q{t}" for t in range(16)]
-    tail = runner.vr.tok.encode("User: Q16") + marker(runner.vr, False)   # the last turn: text, as without it
-    assert got.keys[-len(tail):] == tail and got.last_image_end < len(got.keys) - len(tail)
-    # three images, room for two: the last two of them
+    whole = runner.render(conv, reread_followup="last")
+    assert runner.max_images == 64 and readings(whole) == [(IMG_A, "Q0", False), (IMG_A, "Q100", False)]
+    before = runner.render(conv[:-2], reread_followup="last")
+    assert whole.keys[:before.lasting] == before.keys[:before.lasting] and before.lasting > 0
+
+
+def test_the_image_limit(readers):
+    """A conversation's images count toward the limit, and so does what a follow-up question reads again: the most recent
+    images that fit, or none (its turn is then text, as without the option); it never fails. The limit is the server's
+    (reader_max_images, default 64): 16 here."""
+    vr = with_recipe(readers["plain"], image_numbers=True)
+    runner = ReaderRunner(vr)
+    runner.max_images = 16
+    # three images, room for two: the last two of them, with the numbers they had
     three = [user(*[image_part(data_url(32, 32, 40 + i)) for i in range(11)], text_part("Q0")),
              msg("assistant", "x"), user(text_part("Q1"), image_part(IMG_A), image_part(IMG_B), image_part(IMG_C)),
              msg("assistant", "y"), msg("user", "Q2")]
     got = runner.render(three, reread_followup="last")
-    assert len(got.images) == 16 and [(r.url, r.question) for r in got.images[14:]] == [(IMG_B, "Q2"), (IMG_C, "Q2")]
-    # a later message with images of its own: they keep their room, so the last follow-up before them (Q15) is text
-    new = conv[:-1] + [user(text_part("New?"), image_part(IMG_B))]
-    got = runner.render(new, reread_followup="last")
-    assert [(r.url, r.question) for r in got.images] == [(IMG_A, f"Q{t}") for t in range(15)] + [(IMG_B, "New?")]
-    assert len(runner.render(new).images) == 2
+    assert len(got.images) == 16 and [(r.url, r.told) for r in got.images[14:]] == \
+        [(IMG_B, "[Image 2 of 3] Q2"), (IMG_C, "[Image 3 of 3] Q2")]
+    # the most recent ones of the whole conversation: their numbers in it; an image read alone has none
+    assert [r.told for r in runner.render(three, reread_followup=2).images[14:]] == \
+        ["[Image 13 of 14] Q2", "[Image 14 of 14] Q2"]
+    assert [r.told for r in runner.render(three, reread_followup=1).images[14:]] == ["Q2"]
+    # no room: text, as without the option
+    full = [user(*[image_part(data_url(32, 32, 60 + i)) for i in range(16)], text_part("Q0")), msg("assistant", "x"),
+            msg("user", "Q1")]
+    assert runner.render(full, reread_followup="last") == runner.render(full)
     # a message whose own images are more than 16: the limit holds
     with pytest.raises(ValueError, match="up to 16 images"):
         runner.render([user(*[image_part(data_url(32, 32, 60 + i)) for i in range(17)], text_part("All?"))])

@@ -56,7 +56,7 @@ class CachedState:
     Cached state entry containing RWKV model state, output, and metadata.
     """
     state: List[Dict[str, torch.Tensor]]
-    output: torch.Tensor
+    output: Optional[torch.Tensor]   # last token logits; None: the beginning of a prompt (StateCache.store_prefix)
     token_count: int
     created_at: float
     last_access: float
@@ -132,7 +132,8 @@ class CacheIndex:
         self, tokens: List[int]
     ) -> Tuple[int, Optional[CachedState]]:
         """
-        Find the longest cached prefix.
+        Find the longest cached prefix (an entry without logits counts only as a proper prefix: whoever has all the
+        tokens needs the logits after the last one).
 
         Returns:
             (number of matched tokens, CachedState or None)
@@ -147,7 +148,7 @@ class CacheIndex:
                     break
                 node = node.children[token]
 
-                if node.cached_state is not None:
+                if node.cached_state is not None and (node.cached_state.output is not None or i + 1 < len(tokens)):
                     last_cached_pos = i + 1
                     last_cached_state = node.cached_state
 
@@ -283,6 +284,7 @@ class CacheStats:
 
     system_prompt_entries: int = 0
     interval_entries: int = 0
+    prefix_entries: int = 0
     full_prompt_entries: int = 0
 
     @property
@@ -305,6 +307,7 @@ class CacheStats:
             "checkpoints": {
                 "system_prompt": self.system_prompt_entries,
                 "interval": self.interval_entries,
+                "prefix": self.prefix_entries,
                 "full_prompt": self.full_prompt_entries,
             }
         }
@@ -377,7 +380,7 @@ class StateCache:
             (cached_pos, state, output)
             - cached_pos: number of tokens covered by cache
             - state: RWKV state (if hit)
-            - output: last token logits (if hit)
+            - output: last token logits (if hit; None for a ``store_prefix`` entry, which never covers all the tokens)
         """
         if self.config.cache_level == CacheLevel.NONE:
             self.stats.total_misses += 1
@@ -406,7 +409,7 @@ class StateCache:
                         self.stats.prefix_hits += 1
 
                     state = self._clone_state_to_device(cached.state)
-                    output = cached.output.to(self.output_device)
+                    output = None if cached.output is None else cached.output.to(self.output_device)
                     return cached_pos, state, output
                 else:
                     self.stats.total_misses += 1
@@ -458,6 +461,19 @@ class StateCache:
                     len(tokens),
                 )
 
+    def store_prefix(self, tokens: List[int], state: List[Dict[str, torch.Tensor]]) -> None:
+        """
+        Keep the state after ``tokens``, the beginning of a prompt, without logits: later prompts that start with them
+        and go on continue from it. For a caller that prefills a prompt in parts and knows where the part that later
+        prompts repeat ends (the engine caches whole prompts: ``create_checkpoints``). Nothing at the levels NONE and
+        EXACT, or when the tokens have an entry.
+        """
+        if self.config.cache_level != CacheLevel.PREFIX:
+            return
+        with self._lock:
+            if self.index.find_exact(tokens) is None:
+                self._store(tokens, state, None, "prefix")
+
     def _create_checkpoint_at(
         self,
         tokens: List[int],
@@ -487,11 +503,17 @@ class StateCache:
             state_to_cache = full_state
             output_to_cache = full_output
 
-        cpu_state = self._clone_state_to_cpu(state_to_cache)
-        cpu_output = output_to_cache.cpu().clone()
+        self._store(tokens, state_to_cache, output_to_cache, checkpoint_type)
 
-        memory_bytes = self._calculate_state_memory(cpu_state) + \
-                       cpu_output.numel() * cpu_output.element_size()
+    def _store(self, tokens: List[int], state: List[Dict[str, torch.Tensor]], output: Optional[torch.Tensor],
+               checkpoint_type: str) -> None:
+        """Insert an entry: CPU copies of the state and of the last token's logits, if there are any."""
+        cpu_state = self._clone_state_to_cpu(state)
+        cpu_output = None if output is None else output.cpu().clone()
+
+        memory_bytes = self._calculate_state_memory(cpu_state)
+        if cpu_output is not None:
+            memory_bytes += cpu_output.numel() * cpu_output.element_size()
 
         cached = CachedState(
             state=cpu_state,
@@ -607,6 +629,8 @@ class StateCache:
             self.stats.system_prompt_entries += 1
         elif checkpoint_type == "interval":
             self.stats.interval_entries += 1
+        elif checkpoint_type == "prefix":
+            self.stats.prefix_entries += 1
         else:
             self.stats.full_prompt_entries += 1
 
@@ -619,6 +643,8 @@ class StateCache:
             self.stats.system_prompt_entries -= 1
         elif checkpoint_type == "interval":
             self.stats.interval_entries -= 1
+        elif checkpoint_type == "prefix":
+            self.stats.prefix_entries -= 1
         else:
             self.stats.full_prompt_entries -= 1
 

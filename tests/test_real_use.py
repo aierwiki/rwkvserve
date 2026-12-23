@@ -141,17 +141,22 @@ def s_data_url(seed):
 def test_follow_up_rereads_leave_room_for_pictures_sent_later(rand):
     """With the default follow-up re-read every text question re-read the last picture, and those readings took the
     room of pictures sent later: a screenshot every fourth message failed at the 17th ("Use up to 16 images per
-    conversation"), and so did every message after it (2026-12-23)."""
+    conversation"), and so did every message after it (2026-12-23). Only the question being asked reads one again, and it is
+    always asked with one (2026-12-24: the readings of the answered ones stayed and used up the limit, silently)."""
     runner = ReaderRunner(rand)
     runner.max_images = 16   # the limit of 2026-12-23 (the server's reader_max_images, default 64)
-    renders = [runner.render(m, reread_followup="last") for m in long_conversation(24)]
-    for turn, r in enumerate(renders, 1):
-        own = [m for m in long_conversation(24)[turn - 1] if m.role == "user" and not isinstance(m.content, str)]
-        assert len(r.images) <= runner.max_images
-        assert {ref.url for ref in r.images} >= {part.image_url.url for m in own for part in m.content if part.type == "image_url"}
-    for k in range(15):   # while everything fits, each rendering starts with the one before: the cached prefix holds
-        assert renders[k + 1].keys[:len(renders[k].keys)] == renders[k].keys
-    assert len(renders[15].images) == 16 and len(renders[16].images) == 16   # the 17th picture fits
+    conversations = long_conversation(60)
+    renders = [runner.render(m, reread_followup="last") for m in conversations]
+    for turn, (conv, r) in enumerate(zip(conversations, renders), 1):
+        own = [part.image_url.url for m in conv if m.role == "user" and not isinstance(m.content, str)
+               for part in m.content if part.type == "image_url"]
+        follow_up = turn % 4 != 1
+        assert [ref.url for ref in r.images] == own + own[-1:] * follow_up and (r.lasting > 0) == follow_up
+        if follow_up:
+            assert r.images[-1].question == f"And step {turn}?"
+    for a, b in zip(renders, renders[1:]):   # each rendering starts with what lasts of the one before: the cached prefix
+        n = a.lasting or len(a.keys)
+        assert b.keys[:n] == a.keys[:n]
 
 
 def test_the_pictures_a_conversation_sends_itself_are_still_limited(rand):

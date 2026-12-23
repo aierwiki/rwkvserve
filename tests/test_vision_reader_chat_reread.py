@@ -16,9 +16,9 @@ reader:
   the CLI flags (--no-reader-reread) and the YAML keys (reader_reread: false) reach the model config (a flag over the
   file);
 - the State Cache with both re-reads on (the defaults), question first and image first: every turn's rendering starts
-  with the previous turn's, the next request of a conversation starts from the previous one's cached state (only the
-  new messages are prefilled) and answers as a cold request (no cache: the whole conversation from scratch) does, turn
-  after turn.
+  with what lasts of the previous turn's (all of it, or for a question that re-read earlier images what stands before it),
+  the next request of a conversation starts from that state (only the new messages are prefilled) and answers as a cold
+  request (no cache: the whole conversation from scratch) does, turn after turn.
 
 Run: PYTHONPATH=<rwkvserve>:<rwkvtune> python -m pytest tests/test_vision_reader_chat_reread.py
 """
@@ -65,6 +65,11 @@ def cached(keys) -> bool:
     """The State Cache holds a state for exactly this key sequence (what a prompt is cached under)."""
     n, state, _ = served().state_cache.lookup(list(keys))
     return state is not None and n == len(keys)
+
+
+def kept(keys) -> bool:
+    """The State Cache holds the state after exactly these keys for prompts that go on from there."""
+    return served().state_cache.index.find_exact(list(keys)) is not None
 
 
 def usage(body):
@@ -120,8 +125,10 @@ def test_defaults_reread_followups_and_image_first_messages(rand):
         last, every = rendered(runner, TWO_IMAGE_TURNS, reread_followup="last"), \
             rendered(runner, TWO_IMAGE_TURNS, reread_followup="all")
         assert usage(body3) == last.positions < every.positions and cached(last.keys)
-    # the follow-up started from the cached state of turn 1 (its new messages only)
-    assert calls == [0, len(twice.keys), 0]
+        assert kept(on.keys[:on.lasting]) and kept(last.keys[:last.lasting]) and not cached(on.keys[:on.lasting])
+    # the follow-up started from the cached state of turn 1 (its new messages only); a prompt that re-reads earlier images is
+    # prefilled in two parts: what the next prompt starts with, and the question with the images
+    assert calls == [0, len(twice.keys), on.lasting, 0, last.lasting]
 
 
 # ---------------------------------------------------------------------------------------------- request fields
@@ -136,6 +143,7 @@ def test_request_fields_override_the_default_settings(rand):
         ({"reread_followup": True}, turn2, (True, "last")),
         ({"reread_followup": None}, turn2, (True, "last")),     # null: the server's setting
         ({"reread_followup": "all"}, TWO_IMAGE_TURNS, (True, "all")),
+        ({"reread_followup": 2}, TWO_IMAGE_TURNS, (True, 2)),
         ({"reread_followup": "off"}, TWO_IMAGE_TURNS, (True, "off")),
         ({"reread": False}, IMAGE_FIRST, (False, "last")),       # the image-first message read once
         ({"reread": True}, IMAGE_FIRST, (True, "last")),
@@ -168,7 +176,7 @@ def test_request_fields_override_the_default_settings(rand):
 
 def test_invalid_values_are_rejected(rand):
     turn2 = follow(QFIRST, "Two boxes.", "And the colours?")
-    bad = [{"reread_followup": "both"}, {"reread_followup": "Last"}, {"reread_followup": 2},
+    bad = [{"reread_followup": "both"}, {"reread_followup": "Last"}, {"reread_followup": 0},
            {"reread_followup": ["last"]}, {"reread": "yes"}, {"reread": 1}, {"reread": "true"},
            {"extra_body": {"reread_followup": "none"}}]
     with app_client(ReaderRunner(rand)) as client:
@@ -191,11 +199,12 @@ def test_invalid_values_are_rejected(rand):
 
 
 def test_setting_names(rand):
-    """The serving names of the follow-up re-read: "off" / "last" / "all" (booleans: True = "last"), which render
-    takes as they are ("off" = False: the rendering without the option)."""
+    """The follow-up re-read as a setting: "off" / "last" / "all" or a number of images, as text too (booleans: True =
+    "last"), which render takes as they are ("off" = False: the rendering without the option)."""
     from rwkvserve.inference.vision_reader import followup_setting
-    assert [followup_setting(v) for v in ("off", "last", "all", True, False)] == ["off", "last", "all", "last", "off"]
-    for bad in (None, "Last", "none", 0, 1, ["last"]):
+    assert [followup_setting(v) for v in ("off", "last", "all", True, False, 1, 8, "8")] == \
+        ["off", "last", "all", "last", "off", 1, 8, 8]
+    for bad in (None, "Last", "none", 0, -1, 1.0, "0", "-1", "1.5", ["last"]):
         with pytest.raises(ValueError, match="reread_followup"):
             followup_setting(bad)
     runner = ReaderRunner(rand)
@@ -236,11 +245,11 @@ def test_yaml_keys_and_cli_flags_reach_the_model_config(tmp_path, monkeypatch):
 models:
   - {name: a, path: /a, device: cpu, reader_reread: false, reader_reread_followup: off}
   - {name: b, path: /b, device: cpu, reader_reread_followup: all}
-  - {name: c, path: /c, device: cpu}
+  - {name: c, path: /c, device: cpu, reader_reread_followup: 8}
   - {name: e, path: /e, device: cpu, reader_reread: yes}
 """)["models"]
     assert [(c.reader_reread, c.reader_reread_followup) for c in map(configs, loaded)] == \
-        [(False, "off"), (True, "all"), (True, "last"), (True, "last")]   # YAML reads a bare off as false: "off"
+        [(False, "off"), (True, "all"), (True, 8), (True, "last")]   # YAML reads a bare off as false: "off"
     with pytest.raises(ValueError, match="reader_reread_followup"):
         configs({"name": "d", "path": "/d", "device": "cpu", "reader_reread_followup": "Last"})
 
@@ -265,6 +274,7 @@ models:
     assert settings(*path) == [(True, "last")]   # the defaults: both on
     assert settings(*path, "--no-reader-reread", "--reader-reread-followup", "all") == [(False, "all")]
     assert settings(*path, "--reader-reread", "--reader-reread-followup", "off") == [(True, "off")]
+    assert settings(*path, "--reader-reread-followup", "8") == [(True, 8)]
     assert settings("--model", f"r:{tmp_path}", "--no-reader-reread") == [(False, "last")]
     assert settings("--model", f"r:{tmp_path}", "--reader-reread") == [(True, "last")]
     assert settings("--model-config", str(model_file)) == [(False, "off")]
@@ -278,12 +288,12 @@ models:
 # ---------------------------------------------------------------------------------------------- State Cache
 @pytest.mark.parametrize("first", ["question first", "image first"])
 def test_followup_turns_continue_from_the_cache_and_answer_as_cold(rand, first):
-    """Both re-reads on (the defaults), four turns: each request starts from the cached state of the previous one
-    (the previous turn's whole prompt) and prefills only the new messages, the image read once more with the new
-    question; its answer is the one of a cold request (no State Cache: the whole conversation prefilled from
-    scratch). An image-first first message is read twice in turn 1 (blind, then with its text), and every later
-    rendering still starts with it. Not vacuous: without the follow-up re-read the follow-up answers differ; without
-    the same-message re-read the image-first turn 1 is another prompt."""
+    """Both re-reads on (the defaults), four turns: each request starts from the state the previous one left for it (turn 1:
+    its whole prompt; a follow-up question: what stands before it) and prefills only the messages since, the image read
+    once more with the new question; its answer is the one of a cold request (no State Cache: the whole conversation
+    prefilled from scratch). An image-first first message is read twice in turn 1 (blind, then with its text), and
+    every later rendering still starts with it. Not vacuous: without the follow-up re-read the follow-up answers
+    differ; without the same-message re-read the image-first turn 1 is another prompt."""
     runner = ReaderRunner(rand)
     calls = counting(runner)
     questions = ["And the colours?", "How many boxes are there?", "Which one is the largest?"]
@@ -298,6 +308,7 @@ def test_followup_turns_continue_from_the_cache_and_answer_as_cold(rand, first):
             answers.append(body["choices"][0]["message"]["content"])
             renders.append(rendered(runner, conv, reread=True, reread_followup="last"))
             assert usage(body) == renders[-1].positions and cached(renders[-1].keys)
+            assert kept(renders[-1].keys[:renders[-1].lasting]) == (q is not None)
         offs = [chat(client, c, max_tokens=10, reread_followup="off")["choices"][0]["message"]["content"]
                 for c in convs[1:]]
     turn1 = [(r.url, r.question, r.blind) for r in renders[0].images]
@@ -307,16 +318,19 @@ def test_followup_turns_continue_from_the_cache_and_answer_as_cold(rand, first):
     else:
         assert turn1 == [(url, "", True), (url, "What is in the picture?", False)]
         assert renders[0].positions > rendered(runner, convs[0]).positions
-    for a, b, q in zip(renders, renders[1:], questions):   # each turn's rendering starts with the previous turn's
-        assert b.keys[:len(a.keys)] == a.keys and b.images[:len(a.images)] == a.images
-        assert [(r.url, r.question) for r in b.images[len(a.images):]] == [(url, q)]   # the image, read with q
-    # each later request started from the previous one's cached state ("off" requests: no image to prefill)
-    assert calls == [0] + [len(r.keys) for r in renders[:-1]]
+    own, starts = len(renders[0].images), [0]
+    for a, b, q in zip(renders, renders[1:], questions):   # each turn's rendering starts with what lasts of the one before
+        n = a.lasting or len(a.keys)
+        assert b.keys[:n] == a.keys[:n] and n < b.lasting < len(b.keys)
+        assert b.images[:own] == renders[0].images and [(r.url, r.question) for r in b.images[own:]] == [(url, q)]
+        starts += [n, b.lasting]   # the messages since, then the question with the image read with it
+    # each later request started from the state the previous one left ("off" requests: no image to prefill)
+    assert calls == starts
     assert offs != answers[1:]
 
     cold_runner = ReaderRunner(rand)
     cold_calls = counting(cold_runner)
-    with app_client(cold_runner, cache_level="none") as client:
+    with app_client(cold_runner, cache_level="none") as client:   # no cache: nothing to keep, every prompt in one part
         cold = [chat(client, c, max_tokens=10)["choices"][0]["message"]["content"] for c in convs]
     assert cold == answers and cold_calls == [0] * len(convs)
     assert all(a.strip() for a in answers)

@@ -10,14 +10,16 @@ Flow of a request:
    for an image prefill (``ReaderRunner.prefill_async``: a worker thread, on its own CUDA stream on GPUs, overlapping
    the engine's decoding), then hand the state and the remaining text (at least the forced ">") to the engine, which
    batches it with everything else;
-4. the engine caches the state after each prompt, so the next turn of the conversation only prefills the new
-   messages (its rendering starts with this one's, with or without the re-read layouts).
+4. the next turn of the conversation only prefills the new messages: the engine caches the state after each prompt, and
+   when the last message re-reads earlier images (which the next prompt does not repeat: ``Rendered.lasting``) the state
+   before that message is kept here, so such a prompt is prefilled in two parts.
 Sampling, streaming, stop strings, n and the reasoning parser are the shared chat service's.
 
 Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkvserve.inference.vision_reader):
-- follow-up re-read, ON by default ("last"): a later user message with text and no image of its own re-reads the
-  conversation's images with that text, laid out like a question-first message: the images of the latest user
-  message that had images ("last"), every distinct earlier image ("all"), or none ("off": the turn is plain text).
+- follow-up re-read, ON by default ("last"): the question to be answered, when it has text and no image of its own,
+  re-reads the conversation's images with that text, laid out like a question-first message: the images of the latest
+  user message that had images ("last"), the N most recent distinct ones (a number N), every distinct one ("all"), or
+  none ("off": the turn is plain text). Follow-up questions that have been answered are plain text.
   This is the agent case: a screenshot shared as context, the question a few turns later. The reader has only seen
   the image with the first turn's text (or blind); re-reading it with the actual question recovers what a
   question-first turn gets. Measured with a 1.5B reader (turn 1 "describe the image", turn 2 the benchmark
@@ -26,6 +28,8 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
   is recovered, untrained. Cost, per follow-up turn: one more reader pass per re-read image and its positions in
   the sequence again (first + second look: ~1.9k positions for a 1344x1344 image); the turn's prefill runs the
   tower once per distinct image (the State Cache does not keep tower features). Earlier turns stay cached.
+  A question that leans on what was said before ("and in 2020?") needs a reader that is given the conversation
+  (rwkvtune --context, trained with --followup); such a checkpoint gets it here without a setting.
 - same-message re-read, ON by default: a user message whose images come before its text reads them blind, then the
   text, then the same images again, this time with the text (the image twice in the sequence, the reader twice).
   Untrained it was mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2); trained with it (rwkvtune
@@ -36,9 +40,9 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
   again (~1.9k for a 1344x1344 image). "reread": false (``--no-reader-reread``, YAML reader_reread: false) reads the
   images once, as before.
 Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup (YAML keys of the
-same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all}``), also in every data-parallel
+same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all,N}``), also in every data-parallel
 worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
-``"reread": true|false`` and ``"reread_followup": "off"|"last"|"all"`` (or true = "last" / false = "off"); null or
+``"reread": true|false`` and ``"reread_followup": "off"|"last"|"all"|N`` (or true = "last" / false = "off"); null or
 absent: the server's. Any other value is rejected (HTTP 400).
 Strip order: the readings these layouts add are laid out as the reader was trained (the recipe's ``reread_strip``,
 columns per vertical strip; 0: row by row). A request's ``"reread_strip": W`` overrides it (a non-negative integer; for
@@ -46,8 +50,9 @@ trying widths on a checkpoint trained without one).
 """
 
 import asyncio
+import dataclasses
 import functools
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, Union
 
 from rwkvserve.api.async_serving_chat import AsyncChatCompletionService, PreparedPrompt
 from rwkvserve.inference.vision_reader import STOP, followup_setting, strip_setting
@@ -71,10 +76,11 @@ def _extra_field(request, name: str) -> Optional[Any]:
     return None
 
 
-def reread_options(request, reread: bool = True, reread_followup: str = "last") -> Tuple[bool, str]:
+def reread_options(request, reread: bool = True,
+                   reread_followup: Union[str, int] = "last") -> Tuple[bool, Union[str, int]]:
     """The re-read layouts of a request, (reread, reread_followup) for ``ReaderRunner.render``: the request's
-    "reread" (true / false) and "reread_followup" ("off" / "last" / "all", or true / false) where it sets them, else
-    the given server settings. ValueError (HTTP 400) for any other value."""
+    "reread" (true / false) and "reread_followup" ("off" / "last" / "all" / a number of images, or true / false) where
+    it sets them, else the given server settings. ValueError (HTTP 400) for any other value."""
     value = _extra_field(request, "reread")
     if value is not None:
         if not isinstance(value, bool):
@@ -130,6 +136,12 @@ class ReaderChatService(AsyncChatCompletionService):
         if start < rendered.last_image_end:
             end = self.runner.prefill_end(rendered)   # usually all but the forced ">": see prefill_end
             pixels = await loop.run_in_executor(None, self.runner.load_images, rendered, start)
+            if self.state_cache is not None and start < rendered.lasting:
+                # The last message re-reads earlier images: the conversation's next prompt goes on from before it.
+                before = dataclasses.replace(rendered, last_image_end=rendered.lasting)
+                state = await self.runner.prefill_async(before, start, state, pixels)
+                start = rendered.lasting
+                await loop.run_in_executor(None, self.state_cache.store_prefix, keys[:start], state)
             state = await self.runner.prefill_async(rendered, start, state, pixels, end)
             start = end
         return PreparedPrompt(prompt=keys[start:], engine_kwargs={"cached_state": state, "cache_key": keys},

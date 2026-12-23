@@ -21,11 +21,13 @@ Conversation format (``render``), each piece tokenized on its own exactly as in 
                               layout puts after "User: {q}": every image once more, this time read with the text,
                               and the text again unless the recipe's question_after is off)
   user, text only, follow-up re-read: [prefix] "User: {q}" (image segment)... "\\n{q}"
-                              (``render(reread_followup=...)``, a later user message without images of its own after
-                              one with images: the question-first layout of a message that brings those images after
-                              its text, so the reader reads them again, this time with q; "\\n{q}" unless the recipe's
-                              question_after is off. Which images: those of the most recent user message that had
-                              images ('last', the default), or every distinct earlier image in order ('all'))
+                              (``render(reread_followup=...)``, the question being asked, when it comes without images
+                              of its own after a message with images: the question-first layout of a message that
+                              brings those images after its text, so the reader reads them again, this time with q;
+                              "\\n{q}" unless the recipe's question_after is off. Which images: those of the most
+                              recent user message that had images ('last', the default), the N most recent distinct
+                              ones (a number), or every distinct one ('all'). Once it is answered it stands in the
+                              conversation as text)
   then                        "\\n\\nAssistant: <think></think" ">"   (">" is forced; generation starts after it)
   earlier assistant replies:  "{content}\\n\\n" right after that forced ">"
 Trained: one image in the first user message, with or without text, and text-only later turns.
@@ -36,9 +38,9 @@ marker "\\n\\nAssistant: <think" then the forced ">"; a reply cannot end inside 
 re-read layout (an image that came before its question is read a second time once the question is known: the tower
 runs once per image, the reader twice, and the image is in the sequence twice; rwkvtune trains it with --reread-frac,
 the same sequence: tests/test_vision_reader_reread_training.py), and the follow-up re-read (an image shared in an
-earlier turn is read once more for every later question that comes without images, with that question: a reader pass
-and the image's positions per follow-up turn; the tower runs once per distinct image of a prefill; rwkvtune does not
-train it: its multi-turn rows have text-only later turns).
+earlier turn is read once more for a later question that comes without images, with that question: a reader pass
+and the image's positions per follow-up turn; the tower runs once per distinct image of a prefill; rwkvtune trains it
+with --followup, the same sequence: tests/test_vision_reader_conversation.py).
 ``render`` lays out neither re-read unless asked; the chat service (rwkvserve.api.reader_chat) asks for both by
 default, the follow-up re-read ('last') and the same-message re-read (a reader trained with --reread-frac gains from
 it: the numbers are in that module's docstring): both are server settings and request fields.
@@ -50,6 +52,12 @@ key says W, so a cached state is never taken for another order's. 0 (a recipe wi
 Image numbers (a recipe with ``image_numbers``, rwkvtune's --image-numbers): the reader is told which image of the layout's
 images it reads, "[Image 2 of 3]" before the question it sees (alone where it sees none); an image on its own: nothing. Only
 the reader's question changes, the prompt does not; the image's key carries it like the question.
+The conversation before the message (a recipe with ``context``, rwkvtune's --context): the reader is given the latest
+turns before an image's message (``VisionReaderRWKV.context_ids``: at most that many tokens, the last one always, long
+texts cut in the middle) in front of the question it sees, marked as what was said before. "And in 2020?", or a
+screenshot that comes as the result of a call, does not say what to look for; the turn before it does. Every reading of
+a message with turns before it gets them, the prompt does not change, and neither does the image's key: those turns
+stand before it in the prompt.
 Images of one view (a reader with ``changes``, rwkvtune's --image-changes): an image is compared with the up to
 ``CHANGES_WITHIN`` images of its size shown before it, in its own message or an earlier one (a screenshot after an action, the
 next version of a page); when it shows the view of one of them again, the reader gets its features with what is different
@@ -103,21 +111,23 @@ import torch
 READER_MODEL_TYPE = "rwkv7_vision_reader"
 STOP = "\n\n"
 CHANGES_WITHIN = 4   # images of its size shown before it that an image is compared with (a reader with ``changes``)
-# render(reread_followup=...): off, or which earlier images a follow-up question re-reads
-FOLLOWUP_MODES = {False: None, None: None, "off": None, True: "last", "last": "last", "all": "all"}
-# The follow-up re-read as a serving setting (ModelConfig.reader_reread_followup, serve --reader-reread-followup, a
-# chat request's "reread_followup"): one of these names (``followup_setting``)
+# The follow-up re-read as a setting (render's reread_followup, ModelConfig.reader_reread_followup, serve
+# --reader-reread-followup, a chat request's "reread_followup"): off, which earlier images a follow-up question
+# re-reads, or how many of the most recent distinct ones (``followup_setting``)
 FOLLOWUP_SETTINGS = ("off", "last", "all")
 
 
-def followup_setting(value, name: str = "reread_followup") -> str:
-    """A follow-up re-read setting -> "off", "last" or "all" (what ``render`` takes as reread_followup): one of those
-    names, or a boolean (True = "last"; YAML reads a bare off / on as a boolean). ValueError for anything else."""
+def followup_setting(value, name: str = "reread_followup"):
+    """A follow-up re-read setting -> "off", "last", "all" or a number of images: one of those names, a whole number
+    from 1 on (also as text: a command line's), or a boolean (True = "last"; YAML reads a bare off / on as a boolean).
+    ValueError for anything else."""
     if isinstance(value, bool):
         return "last" if value else "off"
-    if isinstance(value, str) and value in FOLLOWUP_SETTINGS:
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    if value in FOLLOWUP_SETTINGS if isinstance(value, str) else isinstance(value, int) and value >= 1:
         return value
-    raise ValueError(f"{name} must be one of 'off', 'last', 'all', not {value!r}")
+    raise ValueError(f"{name} must be one of 'off', 'last', 'all' or a number of images from 1 on, not {value!r}")
 
 
 def strip_setting(value, name: str = "reread_strip") -> int:
@@ -167,6 +177,7 @@ class ImageRef:
     strip: int = 0         # columns per strip of a re-read's second reading (0: row by row)
     place: str = ""        # what the reader is told before the question: which of the layout's images this is
     earlier: Tuple[str, ...] = ()   # the images (sha256) shown before it that it is compared with, latest last
+    past: Tuple[int, ...] = ()      # the conversation before its message as the reader gets it (token ids)
 
     @property
     def told(self) -> str:
@@ -176,7 +187,7 @@ class ImageRef:
     @property
     def reading(self) -> Tuple:
         """What its reading depends on: readings of a batch that agree in it are done once."""
-        return self.sha, self.question, self.blind, self.strip, self.place, self.earlier
+        return self.sha, self.question, self.blind, self.strip, self.place, self.earlier, self.past
 
 
 @dataclass
@@ -195,6 +206,8 @@ class Rendered:
     last_image_end: int = 0   # keys[:last_image_end] need the runner (the last image, and its closing boundary
     #                           vectors when the reader has them); the rest is plain text
     positions: int = 0        # model input positions of the whole prompt (usage)
+    lasting: int = 0          # > 0: the last message re-reads earlier images, which later prompts of the conversation
+    #                           do not repeat: they start with keys[:lasting] (all before that message), not with keys
 
 
 @dataclass
@@ -324,34 +337,31 @@ class ReaderRunner:
         reread: a user message whose images come before its text has every image twice: read without the text where
         it stands, and once more, read with the text, after the text (the module docstring's re-read layout). Every
         other message, and every message without it, is rendered as before.
-        reread_followup: False (default: every message as before; also None or "off"), True or "last", or "all"
-        (the chat service passes its setting here, "last" by default: rwkvserve.api.reader_chat). A later user message
-        with text and no images of its own, after a user message with images, is laid out as a question-first message
-        that brings those images after its text (the module docstring's follow-up re-read): the images of the most
-        recent user message that had images ("last"), or every distinct earlier image in order of first appearance
-        ("all"). Every such message of the conversation is laid out this way, so the rendering of a conversation
-        starts with that of its earlier turns (the State Cache prefix). Its readings count toward ``max_images``,
-        after the images the user messages of the whole conversation bring themselves, those that come later
-        included: when they do not all fit in what those leave, the most recent images that fit are re-read, and when
-        none fits the message is text, as without the option. So a follow-up question never fails because of the
-        limit, and the re-reads never take the room of an image the user sends later (until 2026-12-23 they did: a
-        conversation with a screenshot every fourth message failed at the 17th, "Use up to 16 images per
-        conversation", and every message after it). A conversation whose new image displaces the re-reads of earlier
-        turns renders those turns anew, so its cached prefix ends before them. The images are not inspected again
-        (one header read per URL and rendering); the prefill runs the tower once per distinct image.
+        reread_followup: False (default: every message as before; also None or "off"), or a ``followup_setting`` (the
+        chat service passes its own, "last" by default: rwkvserve.api.reader_chat). When the last message, the question
+        to be answered, has text and no images of its own and stands after a message with images, it is laid out as a
+        question-first message that brings those images after its text (the module docstring's follow-up re-read): the
+        images of the most recent user message that had images ("last"), the N most recent distinct ones (a number) or
+        every distinct one ("all"), in order of first appearance. A follow-up question that has been answered stands in
+        the conversation as the text it was: every image is in the prompt where it was sent, and once more with the
+        question that is being asked. (Until 2026-12-24 every follow-up of a conversation kept its re-readings: they
+        used up ``max_images``, after some 60 questions nothing was read again without a word about it, and the model
+        saw one image read with many questions; training knows one.) The re-readings count toward ``max_images`` after
+        the images of the conversation: the most recent ones that fit are read again, and when none fits the message is
+        text, as without the option, so a follow-up question never fails because of the limit. ``Rendered.lasting``
+        says where the part that the conversation's next prompt repeats ends. With a recipe's image numbers the images
+        keep the numbers of the whole conversation when several are read again out of more. The images are not
+        inspected again (one header read per URL and rendering); the prefill runs the tower once per distinct image.
         reread_strip: columns per vertical strip of the readings these two layouts add (the module docstring's strip
         order; 0: row by row). None: the recipe's, what the reader was trained with. No other reading changes."""
         from rwkvtune.vision.reader import model as reader_model
         from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
 
-        try:
-            followup = FOLLOWUP_MODES[reread_followup]
-        except (KeyError, TypeError):
-            raise ValueError(f"reread_followup must be one of False, True, 'off', 'last', 'all', not "
-                             f"{reread_followup!r}") from None
+        followup = "off" if reread_followup is None else followup_setting(reread_followup)
         vr, tok = self.vr, self.vr.tok
         strip = vr.recipe.reread_strip if reread_strip is None else strip_setting(reread_strip)
         numbers = getattr(vr.recipe, "image_numbers", False)   # an older rwkvtune does not know it
+        hears = getattr(vr.recipe, "context", 0) > 0           # the reader is given the conversation before a message
         compares = getattr(vr.reader, "changes", None) is not None
         compared: Dict[str, Tuple[str, ...]] = {}   # per image URL: what its latest showing is compared with
         before: List[ImageRef] = []                 # the images of the conversation so far, one entry per showing
@@ -368,24 +378,22 @@ class ReaderRunner:
         keys = out.keys
         seen_urls: Dict[str, ImageRef] = {}
         shown: List[List[str]] = []   # the image URLs of every user message so far that had images (reread_followup)
-        # later[i]: the readings the user messages after turn i bring themselves (their images, and with reread an
-        # image-first message's second reading): the follow-up re-reads before them leave them their room
-        later = [0] * (len(turns) + 1)
-        for i in range(len(turns) - 1, -1, -1):
-            role, parts = turns[i]
-            later[i] = later[i + 1] + (self._own_readings(parts, reread) if role == "user" else 0)
+        said: List[Tuple[str, str]] = []   # the turns before this one: (question, answer)
+        asked = ""                         # the text of the latest user message
         for i, (role, parts) in enumerate(turns):
             texts = [t for kind, t in parts if kind == "text" and t.strip()]
             urls = [t for kind, t in parts if kind == "image"]
             text = clean_question("\n".join(texts))
-            again = False   # a follow-up re-read: this turn's images were read before
+            last = i == len(turns) - 1
+            again, places = False, None   # again: a follow-up re-read, this turn's images were read before
             if role == "user" and urls:
                 shown.append(urls)
-            elif role == "user" and followup and text and shown:
-                # A follow-up question: the earlier images come with it, after its text (the parts only say where
-                # the text is: first, so the question-first layout below).
-                urls = self._followup_urls(shown, followup, len(out.images) + later[i + 1])
-                again = True
+            elif role == "user" and last and followup != "off" and text and shown:
+                # The question to be answered is a follow-up: the earlier images come with it, after its text (the parts
+                # only say where the text is: first, so the question-first layout below).
+                urls, places = self._followup_urls(shown, followup, self.max_images - len(out.images))
+                again = bool(urls)
+                out.lasting = len(keys) if urls else 0
             if role == "system":
                 if i != 0:
                     raise ValueError("System messages are only supported at the start of the conversation")
@@ -398,7 +406,9 @@ class ReaderRunner:
                 if i == 0 or turns[i - 1][0] != "user":
                     raise ValueError("An assistant message must follow a user message")
                 keys += tok.encode(text + STOP)
+                said.append((asked, text))
             else:
+                asked = text
                 if not urls:
                     if not text:
                         raise ValueError("A nonempty user message is required")
@@ -412,7 +422,11 @@ class ReaderRunner:
                     # One pass over the images per reading: as they came and, with reread, once more after the text
                     # of an image-first message, this time read with it.
                     readings = [image_first] + ([False] if reread and image_first and text else [])
-                    places = reader_model.image_places(len(urls)) if numbers else [""] * len(urls)
+                    if not numbers:
+                        places = [""] * len(urls)
+                    elif places is None:
+                        places = reader_model.image_places(len(urls))
+                    past = tuple(vr.context_ids(said)) if hears and said else ()
                     earlier = [compared.get(url, ()) for url in urls]   # images read again: as when they were shown
                     if compares and not again:
                         for n, url in enumerate(urls):
@@ -427,14 +441,14 @@ class ReaderRunner:
                             if len(out.images) == self.max_images:
                                 raise ValueError(
                                     f"Use up to {self.max_images} images per conversation: this server reads at most "
-                                    f"that many (a follow-up's re-reads included) and can be started with more "
+                                    f"that many and can be started with more "
                                     f"(rwkvserve --reader-max-images N, or reader_max_images in the model YAML)")
                             if url not in seen_urls:
                                 seen_urls[url] = self._inspect(url)
                             ref = seen_urls[url]
                             keys += opener
                             out.image_at[len(keys)] = len(out.images)
-                            ref = ImageRef(url, ref.sha, seen, blind, ref.size, W, place, others)
+                            ref = ImageRef(url, ref.sha, seen, blind, ref.size, W, place, others, past)
                             out.images.append(ref)
                             keys.append(("image", ref.sha, ref.told, W) if W else ("image", ref.sha, ref.told))
                             out.last_image_end = len(keys)
@@ -443,7 +457,6 @@ class ReaderRunner:
                                 out.last_image_end = len(keys)
                         if text and (blind or vr.recipe.question_after):
                             keys += tok.encode("\n" + text)   # recipe.question_after off: the "plain" format
-                last = i == len(turns) - 1
                 keys += (tok.encode(ASSISTANT_THINK) if last and think else list(vr.ids_asst)) + forced
         out.positions = sum(map(_key_positions, keys))
         out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
@@ -455,26 +468,16 @@ class ReaderRunner:
         return tuple(b.sha for b in before if grid(b) == grid(ref))[-CHANGES_WITHIN:]
 
     @staticmethod
-    def _own_readings(parts, reread: bool) -> int:
-        """Readings a user message's own images take (``render``): each image once, twice when ``reread`` reads an
-        image-first message's images again after its text."""
-        from rwkvtune.vision.reader.model import clean_question
+    def _followup_urls(shown: List[List[str]], mode, room: int) -> Tuple[List[str], List[str]]:
+        """The images a follow-up question re-reads (``render``'s reread_followup) and what the reader is told each one
+        is (a recipe's image numbers): those of the last message that had images ("last"), the ``mode`` most recent
+        distinct ones so far or every distinct one ("all"), at most ``room`` of them, the most recent ones (none: [])."""
+        from rwkvtune.vision.reader.model import image_places
 
-        urls = [t for kind, t in parts if kind == "image"]
-        if not urls:
-            return 0
-        text = clean_question("\n".join(t for kind, t in parts if kind == "text" and t.strip()))
-        image_first = next(kind for kind, t in parts if kind == "image" or t.strip()) == "image"
-        return len(urls) * (2 if reread and image_first and text else 1)
-
-    def _followup_urls(self, shown: List[List[str]], mode: str, used: int) -> List[str]:
-        """The images a follow-up question re-reads (``render``'s reread_followup): those of the last message that
-        had images ("last") or every distinct one so far ("all"), the most recent ones that fit in ``max_images``
-        after ``used`` readings (the conversation's before it, and those the user messages after it bring; none:
-        [])."""
         urls = shown[-1] if mode == "last" else list(dict.fromkeys(u for message in shown for u in message))
-        room = self.max_images - used
-        return urls[max(0, len(urls) - room):] if room > 0 else []
+        most = room if isinstance(mode, str) else min(mode, room)
+        some = urls[max(0, len(urls) - most):] if most > 0 else []
+        return some, image_places(len(urls))[-len(some):] if len(some) > 1 else [""] * len(some)
 
     def _inspect(self, url) -> ImageRef:
         from PIL import Image, UnidentifiedImageError
@@ -608,9 +611,9 @@ class ReaderRunner:
                 for ref in refs:
                     index.setdefault(ref.reading, len(index))
             # none: a span without an image (the closing boundary vectors after a state that has it)
-            shas, questions, blinds, strips, places, earlier = zip(*index) if index else ((),) * 6
+            shas, questions, blinds, strips, places, earlier, pasts = zip(*index) if index else ((),) * 7
             Ks = [vr.inference_k(grids[sha].shape[0] * grids[sha].shape[1]) for sha in shas]
-            more = {"strips": strips, "places": places}
+            more = {"strips": strips, "places": places, "contexts": pasts}
             views = [vr.reader.changes(grids[sha], [grids[e] for e in es]) if es else grids[sha]
                      for sha, es in zip(shas, earlier)]
             reads = self._read(views, questions, blinds, Ks, **{k: v for k, v in more.items() if any(v)})
@@ -671,17 +674,18 @@ class ReaderRunner:
             j = cut[j]
         return groups[::-1]
 
-    def _read(self, grids, questions, blinds, Ks, strips=None, places=None):
+    def _read(self, grids, questions, blinds, Ks, strips=None, places=None, contexts=None):
         """VisionReaderRWKV.read_images over several groups of similar length; returns per read (embeddings
         [K (+K2), C], [state vectors [K (+K2), C] per state layer]). strips: per read its strip width (0 / None: row
-        by row); places: per read what the reader is told before the question ("" / None: nothing)."""
+        by row); places: per read what the reader is told before the question ("" / None: nothing); contexts: per read
+        the token ids of the conversation before its message (() / None: none)."""
         tok = self.vr.tok
         lengths = [len(tok.encode("User: " + ("" if b else q) + (places[i] if places else ""))) + K
-                   for i, (q, b, K) in enumerate(zip(questions, blinds, Ks))]
+                   + (len(contexts[i]) if contexts else 0) for i, (q, b, K) in enumerate(zip(questions, blinds, Ks))]
         out = [None] * len(Ks)
         for group in self._groups(lengths):
-            how = {name: [per[i] for i in group] for name, per in (("strips", strips), ("places", places))
-                   if per and any(per[i] for i in group)}
+            given = {"strips": strips, "places": places, "contexts": contexts}
+            how = {name: [per[i] for i in group] for name, per in given.items() if per and any(per[i] for i in group)}
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
                 embeds, vecs = self.vr.read_images([questions[i] for i in group], [grids[i] for i in group],
                                                    [Ks[i] for i in group], blind=[blinds[i] for i in group],
