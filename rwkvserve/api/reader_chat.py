@@ -47,9 +47,9 @@ trying widths on a checkpoint trained without one).
 
 import asyncio
 import functools
-from typing import Any, Optional, Tuple
+from typing import Tuple
 
-from rwkvserve.api.async_serving_chat import AsyncChatCompletionService, PreparedPrompt
+from rwkvserve.api.async_serving_chat import AsyncChatCompletionService, PreparedPrompt, extra_field
 from rwkvserve.inference.vision_reader import STOP, followup_setting, strip_setting
 
 
@@ -62,25 +62,16 @@ def wants_thinking(request) -> bool:
     return False
 
 
-def _extra_field(request, name: str) -> Optional[Any]:
-    """A field the request carries beyond the OpenAI ones: at the top level of the body (``model_extra``), else in
-    ``extra_body``; None when absent or null."""
-    for source in (request.model_extra or {}, request.extra_body or {}):
-        if source.get(name) is not None:
-            return source[name]
-    return None
-
-
 def reread_options(request, reread: bool = True, reread_followup: str = "last") -> Tuple[bool, str]:
     """The re-read layouts of a request, (reread, reread_followup) for ``ReaderRunner.render``: the request's
     "reread" (true / false) and "reread_followup" ("off" / "last" / "all", or true / false) where it sets them, else
     the given server settings. ValueError (HTTP 400) for any other value."""
-    value = _extra_field(request, "reread")
+    value = extra_field(request, "reread")
     if value is not None:
         if not isinstance(value, bool):
             raise ValueError(f"reread must be true or false, not {value!r}")
         reread = value
-    value = _extra_field(request, "reread_followup")
+    value = extra_field(request, "reread_followup")
     if value is not None:
         reread_followup = followup_setting(value)
     return reread, reread_followup
@@ -89,7 +80,7 @@ def reread_options(request, reread: bool = True, reread_followup: str = "last") 
 def strip_option(request) -> dict:
     """``ReaderRunner.render``'s reread_strip as the request sets it ("reread_strip": columns per strip), else {}: the
     recipe's. ValueError (HTTP 400) for a value that is not a non-negative integer."""
-    value = _extra_field(request, "reread_strip")
+    value = extra_field(request, "reread_strip")
     return {} if value is None else {"reread_strip": strip_setting(value)}
 
 

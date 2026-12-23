@@ -344,6 +344,18 @@ Use --pp N to split each model's layers across N GPUs in one process:
         help="Reasoning parser to use (default: deepseek_r1). Available: deepseek_r1, think",
     )
 
+    tool_group = parser.add_argument_group("Tool calling arguments")
+    tool_group.add_argument(
+        "--tool-format",
+        type=str,
+        default=None,
+        choices=["json", "tags"],
+        help="How the function calls and results of a conversation are written in the prompt: a ```json fence and "
+             "\"Function output:\" (json, the default), or <tool_call> and <tool_response> tags (tags), both official "
+             "RWKV-7 G1 formats. Calls in replies are found in both. A request's \"tool_format\" overrides it. Also "
+             "the YAML key tool_format",
+    )
+
     reader_group = parser.add_argument_group("Vision reader arguments (rwkv7_vision_reader checkpoints)")
     reader_group.add_argument(
         "--reader-reread-followup",
@@ -683,7 +695,9 @@ Use --pp N to split each model's layers across N GPUs in one process:
             if args.dp_worker_threads < 1:
                 parser.error("--dp-worker-threads must be at least 1")
             config.dp_worker_threads = args.dp_worker_threads
-        # a model file's reader settings hold unless the flag is given
+        # a model file's tool and reader settings hold unless the flag is given
+        if args.tool_format is not None:
+            config.tool_format = args.tool_format
         if args.reader_reread is not None:
             config.reader_reread = args.reader_reread
         if args.reader_reread_followup is not None:

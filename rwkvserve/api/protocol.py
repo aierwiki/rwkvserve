@@ -7,7 +7,9 @@ Defines request and response data models compatible with the OpenAI API.
 import time
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StringConstraints
+from pydantic import (
+    BaseModel, ConfigDict, Field, SerializeAsAny, StrictFloat, StringConstraints, model_serializer,
+)
 from typing_extensions import Annotated
 
 
@@ -92,12 +94,36 @@ class ImagePart(BaseModel):
 ChatContentPart = Annotated[Union[TextPart, ImagePart], Field(discriminator="type")]
 
 
+class FunctionCall(BaseModel):
+    """The function a tool call names; arguments: a JSON string."""
+    name: str
+    arguments: str = "{}"
+
+
+class ToolCall(BaseModel):
+    """A function call of an assistant message."""
+    id: str
+    type: Literal["function"] = "function"
+    function: FunctionCall
+
+
 class ChatMessage(BaseModel):
-    """Chat message."""
-    role: Literal["system", "user", "assistant"] = "user"
+    """Chat message. An assistant message may call functions (tool_calls); a "tool" message has the result of one."""
+    role: Literal["system", "user", "assistant", "tool"] = "user"
     content: Optional[Union[str, List[ChatContentPart]]] = None
     reasoning_content: Optional[str] = None
     name: Optional[str] = None
+    tool_calls: Optional[List[ToolCall]] = None
+    tool_call_id: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _leave_out_unused_tool_fields(self, handler):
+        """A message without tools is written as it always was: no null tool fields."""
+        fields = handler(self)
+        for name in ("tool_calls", "tool_call_id"):
+            if fields.get(name) is None:
+                fields.pop(name, None)
+        return fields
 
 
 class ChatCompletionRequest(OpenAIBaseModel):
@@ -117,6 +143,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
     user: Optional[str] = None
     extra_body: Optional[Dict[str, Any]] = None
     response_format: Optional[ResponseFormat] = None
+    tools: Optional[Any] = None        # checked by rwkvserve.api.tools, like tool_choice
+    tool_choice: Optional[Any] = None
 
 
 class VisionChoiceRequest(BaseModel):
@@ -164,10 +192,20 @@ class DeltaMessage(BaseModel):
     reasoning_content: Optional[str] = None
 
 
+class DeltaToolCall(ToolCall):
+    """A streamed function call, sent whole; index: its place among the calls of the message."""
+    index: int
+
+
+class ToolCallDeltaMessage(DeltaMessage):
+    """The delta of a chunk that brings function calls (no other has a tool_calls field)."""
+    tool_calls: List[DeltaToolCall]
+
+
 class ChatCompletionStreamResponseChoice(BaseModel):
     """Streaming chat completion response choice."""
     index: int
-    delta: DeltaMessage
+    delta: SerializeAsAny[DeltaMessage]
     finish_reason: Optional[str] = None
 
 

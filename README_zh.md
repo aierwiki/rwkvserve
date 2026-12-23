@@ -16,6 +16,7 @@
 - **State Cache** — 基于 Trie 的前缀级状态缓存，加速重复前缀推理
 - **LoRA 热加载** — 支持加载 LoRA 适配器并在线推理（vLLM 风格的 `--enable-lora --lora-modules name=path`）
 - **Reasoning 输出** — 支持思考模式（`<think>...</think>`），分离推理过程与最终回答，兼容 `reasoning_content` 字段
+- **工具调用** — 支持 OpenAI 的 `tools`、`tool_choice`、`tool_calls` 和 `tool` 消息，按 RWKV-7 G1 官方的函数调用格式书写，文本模型和视觉读图器都可用，支持流式
 - **Data Parallel** — 每张 GPU 一个工作进程（文本模型连同其 LoRA 适配器、视觉读图器 checkpoint 均可）；请求发给在途请求最少的进程，同一对话的下一轮留在缓存了它的那张 GPU 上（`/dp/stats`；实机检查用 `benchmarks/dp_check.py`）
 - **Pipeline Parallel** — 把一个模型的各层分到同一进程里的几张 GPU 上（`--pp N`），用于单卡放不下的模型；输出与单卡逐位相同；可与数据并行组合（`--gpus 0,1,2,3 --pp 2`），支持 State Cache、LoRA、视觉读图器和 CUDA graph（实机检查用 `benchmarks/pp_check.py`）
 - **Multi-Model** — 同时部署多个模型，按 `model` 字段自动路由
@@ -230,6 +231,40 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+### 工具调用
+
+`/v1/chat/completions` 支持 OpenAI 的 `tools` 和 `tool_choice`（`"none"`、`"auto"`、`"required"` 或指定函数），以及带 `tool_calls` 的 assistant 消息和 `tool` 消息（内容可以是字符串或文字片段列表，视觉读图器还可以带图）。调用放在 `message.tool_calls` 里返回，流式时放在 `delta.tool_calls` 里（每个调用整块发送，普通文字不延迟），`finish_reason` 为 `"tool_calls"`。
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "rwkv-7",
+    "messages": [{"role": "user", "content": "奥斯陆现在天气怎么样？"}],
+    "tools": [{"type": "function", "function": {
+      "name": "get_weather",
+      "description": "Current weather of a city",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }}],
+    "tool_choice": "auto",
+    "max_tokens": 512,
+    "temperature": 0
+  }'
+```
+
+提示词按 RWKV-7 G1 的两种官方格式之一书写，用 `--tool-format`、YAML 键 `tool_format` 或请求里的 `"tool_format"` 选择：
+
+| | 调用 | 调用的结果 |
+|---|---|---|
+| `json`（默认） | `` ```json `` 代码块里的 JSON | 用户消息 `Function output:` |
+| `tags` | `<tool_call>` 标签里的 JSON | 带 `<tool_response>` 标签的用户消息 |
+
+- 工具以 JSON 列表写在系统消息里，排在客户端自己的系统消息之后。RWKV 的对话格式用空行分隔轮次，所以带工具的请求里，所有文字中的空行都会去掉。
+- 不管设成哪种格式，两种写法的调用都能识别。能解析成 JSON、且函数名在 `tools` 里的才算调用；其余内容（代码、别的 JSON、被 `max_tokens` 截断的调用）一律按文字返回。请求不写 `max_tokens` 时默认 100，对调用来说偏小。
+- `"required"` 和指定函数会替模型写好调用的开头；提示词开了思考时，写在思考结束之后。
+- 对视觉读图器来说，工具结果就是一条用户消息：带图就照常读图；不带图则和其他追问一样，带着这段文字把最近的图再读一遍（`"reread_followup": "off"` 可关闭）。
+- 以下情况返回 HTTP 400：工具定义有误、`tool_choice` 无法识别、`tool` 消息找不到对应的调用、工具和 JSON 形式的 `response_format` 同时使用。
+
 ### 视觉区域
 
 注册支持区域的视觉 runner 后，`/v1/chat/completions` 的 `image_url` 可以在内联图片 `url` 旁提供 `region`。坐标依次为相对整图归一化的左、上、右、下，例如 `[0.25, 0.5, 0.5, 0.75]`。视觉塔先编码整图，再取指定区域的特征。同一个请求可对相同图片指定多个不同区域。
@@ -256,6 +291,11 @@ LoRA 参数:
 Reasoning 参数:
   --enable-reasoning          启用 reasoning 内容提取
   --reasoning-parser NAME     解析器名称（默认: deepseek_r1）
+
+工具调用参数:
+  --tool-format {json,tags}   调用和结果在提示词里的写法：```json 代码块和 "Function output:"（json，默认），或
+                              <tool_call> 和 <tool_response> 标签（tags）；请求里的 "tool_format" 可覆盖。
+                              YAML 键名 tool_format
 
 视觉读图器参数（rwkv7_vision_reader）:
   --reader-reread-followup {off,last,all}
@@ -311,6 +351,7 @@ rwkvserve/
 │   ├── api_server.py        # FastAPI 应用
 │   ├── async_serving_chat.py      # Chat Completions
 │   ├── async_serving_completion.py # Text Completions
+│   ├── tools.py            # 工具调用：请求转成提示词文字，从回复里找出调用
 │   ├── model_manager.py    # 多模型管理与路由
 │   └── protocol.py         # 请求/响应协议定义
 ├── entrypoints/       # 入口

@@ -13,6 +13,10 @@ Nothing else changes. The best ending token hands its logit to the tag's first t
 greedy reply is the same, token by token, up to where it would have ended, and a reply that closes its block itself and
 then says something is the same to its end.
 
+The answer may be given its beginning (``then``): those tokens come right after the tag, whoever wrote it, and the model
+goes on from there. The tag's last character is then a token of its own: a vocabulary also has tokens like ">{", which
+would put the model's own beginning before the given one.
+
 It is not tied to a model or a prompt format: the tokenizer, the tag, the stop strings and the stop tokens are
 arguments. Stop strings a client sends with its request are the client's: they end the reply wherever they appear.
 """
@@ -35,6 +39,7 @@ class ThinkTokens:
         self.table: Dict[int, bytes] = tokenizer.idx2token
         self.close_bytes = close.encode("utf-8")
         self.close: List[int] = [int(t) for t in tokenizer.encode(close)]
+        self.last = int(tokenizer.encode(close[-1])[0])      # its last character alone
         stops = [s.encode("utf-8") for s in stop if s]
         ids = {int(t) for t in stop_token_ids if t is not None}
         self.always: Set[int] = ids | {t for t, piece in self.table.items() if any(s in piece for s in stops)}
@@ -68,11 +73,13 @@ class ThinkGuard:
     ``mask_rows`` is ``mask_logits`` for a whole batch).
 
     It never ends the reply itself (``update`` returns False). budget: tokens of thinking after which the tag is
-    forced (None: no limit; 0: at once). closed_by: "model" (it wrote the tag itself), "guard" (it was about to end
-    its turn), "budget", or None while the block is open; thinking_tokens: the tokens before the tag."""
+    forced (None: no limit; 0: at once). then: the tokens the answer has to begin with. closed_by: "model" (it wrote the
+    tag itself), "guard" (it was about to end its turn), "budget", or None while the block is open; thinking_tokens: the
+    tokens before the tag."""
 
-    def __init__(self, tokens: ThinkTokens, budget: Optional[int] = None):
+    def __init__(self, tokens: ThinkTokens, budget: Optional[int] = None, then: Sequence[int] = ()):
         self.tokens, self.budget = tokens, budget
+        self._then: List[int] = list(then)       # what is left of the given beginning of the answer
         self.thinking_tokens = 0
         self.closed_by: Optional[str] = None
         self.answered = False                    # the answer has begun
@@ -94,7 +101,7 @@ class ThinkGuard:
         beginning of a stop string (which the turn may still end with)."""
         self._tail = text
         begun = next((k for k in range(len(text)) if text[k:] in self.tokens.after), len(text))
-        self.answered = bool(text[:begun].strip())
+        self.answered = not self._then and bool(text[:begun].strip())
 
     def _next(self, device) -> Optional[Tuple]:
         """What the next token's logits need: None (nothing), ("force", the only token that may come), ("mask", ids that
@@ -102,7 +109,10 @@ class ThinkGuard:
         if self.answered:
             return None
         if self.closed_by is not None:           # no ending without an answer
-            return "mask", self.tokens.endings(self._tail, device, bare=True)
+            return ("force", self._then[0]) if self._then else \
+                ("mask", self.tokens.endings(self._tail, device, bare=True))
+        if self._then and self._tail.endswith(self.tokens.close_bytes[:-1]):
+            return "force", self.tokens.last
         if not self._forced and self.budget is not None and self.thinking_tokens >= self.budget:
             self._closing, self._forced = "budget", self._rest_of_tag()
         if self._forced:
@@ -162,6 +172,7 @@ class ThinkGuard:
         if self.answered:
             return False
         if self.closed_by is not None:
+            del self._then[:1]
             self._after_tag(self._tail + (self.tokens.table.get(token_id) or b""))
             return False
         if self._forced:

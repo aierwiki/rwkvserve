@@ -250,6 +250,21 @@ def test_the_request_reaches_the_worker_unchanged(text_ref, text_dp, aloop):
     assert answer(got) == answer(want)
 
 
+def test_requests_with_tools_equal_the_in_process_service(text_ref, text_dp, aloop):
+    """Tools, calls and results cross to the worker as they are: its service writes the prompt and opens a forced call
+    (this model writes none, so its reply is the beginning of the call and text)."""
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"properties": {"a": {"type": "string"}}}}}]
+    called = PROMPTS[1] + [{"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f"}}]},
+                           {"role": "tool", "tool_call_id": "1", "content": [text_part("4")]}]
+    cases = [(PROMPTS[1], {}), (PROMPTS[1], {"tool_choice": "required"}), (called, {}),
+             (called, {"tool_format": "tags"})]
+    want = [answer(chat(aloop, text_ref, m, tools=tools, **kw)) for m, kw in cases]
+    assert [answer(chat(aloop, text_dp, m, tools=tools, **kw)) for m, kw in cases] == want
+    assert len({w[1]["prompt_tokens"] for w in want}) == 4 and want[1][0][0][0].startswith("```json")
+    bad = chat(aloop, text_dp, PROMPTS[1], tools=tools, tool_choice="any")
+    assert isinstance(bad, ErrorResponse) and "tool_choice" in bad.message
+
+
 def test_completions_equal_the_in_process_service(text_ref, text_dp, aloop):
     """Bug (previous engine): a data-parallel model had no completion service: /v1/completions answered "model not
     found"."""
@@ -905,7 +920,8 @@ def test_reader_streaming_and_errors_through_the_api(reader_ref, reader_api, alo
 def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api, aloop):
     """A vision reader's re-read settings (ModelConfig.reader_reread / reader_reread_followup, 2026-12-21) are the
     chat service's in every worker: the defaults (follow-up re-read "last", same-message re-read on), and others
-    given to the model config (both off); a request's own fields still override them in the worker."""
+    given to the model config (both off); a request's own fields still override them in the worker. So is the format of
+    function calls (ModelConfig.tool_format)."""
     from rwkvserve.api.protocol import ChatMessage
     from rwkvserve.inference.vision_reader import ReaderRunner
 
@@ -914,7 +930,7 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
     assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "last"}] * 2
 
     config = reader_config(reader_dir, GPUS)
-    config.reader_reread, config.reader_reread_followup = False, "off"
+    config.reader_reread, config.reader_reread_followup, config.tool_format = False, "off", "tags"
     dp = load(config, "dp_helpers:reader_worker")
     try:
         run(aloop, dp.chat_service.ensure_started())
@@ -936,5 +952,8 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
         response = run(aloop, dp.chat_service.create_chat_completion(
             ChatCompletionRequest(**reader_body(conv, reread_followup="both"))))
         assert isinstance(response, ErrorResponse) and "reread_followup" in response.message
+        response = run(aloop, dp.chat_service.create_chat_completion(ChatCompletionRequest(**reader_body(
+            conv, max_tokens=4, tool_choice="required", tools=[{"type": "function", "function": {"name": "f"}}]))))
+        assert response.choices[0].message.content.startswith("<tool_call>")   # no call: its beginning and text
     finally:
         run(aloop, dp.data_parallel_engine.shutdown())
