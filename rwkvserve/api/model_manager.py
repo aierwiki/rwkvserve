@@ -14,6 +14,7 @@ Features:
 
 import asyncio
 import os
+import time
 import yaml
 import torch
 from dataclasses import dataclass, field
@@ -414,6 +415,9 @@ class ModelManager:
                                                   pipeline=pipeline, pipeline_layers=config.pp_layers)
             if pipeline:
                 print(f"Pipeline: {runner.model.pipeline}")
+            started = time.time()
+            if runner.warm_up():   # kernels built on first use: before the first request, not during it
+                print(f"Vision reader warmed up ({time.time() - started:.1f}s)")
             return self.register_reader_runner(config.name, runner, config=config)
 
         if is_vision_checkpoint(config.path):

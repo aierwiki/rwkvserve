@@ -234,6 +234,40 @@ The API accepts ordered inline image data URLs in `/v1/chat/completions`. Vision
 
 Directories exported by `python -m rwkvtune.vision.reader.export` (frozen official RWKV-7 `.pth`, frozen Qwen3.5 vision tower, trained question-first reader) load with the same `--model-path`; the `.pth` needs no `config.json`. The reader prefills each image segment once into the RWKV state (in a worker thread); the rest of the prompt and decoding run in the normal continuous-batching engine, so sampling, streaming, `stop`, `n`, `max_tokens` and `--enable-reasoning` work as for text models. The state after every prompt is cached (keys: token ids plus image content hashes), so the next turn of a conversation only prefills its new messages. Text-only requests are plain RWKV requests (bit-identical to the base model). Image regions and choice scores are not supported.
 
+Serving a trained reader and asking it about a picture (the openai package; pictures go inline as data URLs):
+
+```bash
+python -m rwkvtune.vision.reader.export --ckpt runs/reader/last.pt --qwen /path/to/Qwen3.5-0.8B \
+    --rwkv /path/to/rwkv7-g1m-1.5b.pth --out ./reader          # the trained reader with the frozen RWKV and vision tower
+rwkvserve --model-path ./reader --model-name reader --enable-reasoning --port 8000
+```
+
+```python
+import base64
+from openai import OpenAI
+
+client = OpenAI(api_key="dummy", base_url="http://localhost:8000/v1")
+url = "data:image/png;base64," + base64.b64encode(open("screen.png", "rb").read()).decode()
+stream = client.chat.completions.create(
+    model="reader", temperature=0, max_tokens=512, stream=True,
+    messages=[{"role": "user", "content": [
+        {"type": "text", "text": "What does the error message say?"},   # question first, or the picture first
+        {"type": "image_url", "image_url": {"url": url}},
+    ]}],
+    extra_body={"chat_template_kwargs": {"enable_thinking": True}},     # thinking on; leave it out to answer directly
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta
+    print(getattr(delta, "reasoning_content", None) or delta.content or "", end="", flush=True)
+```
+
+Pictures: PNG, JPEG or WebP data URLs (`data:image/png;base64,...`), up to 8 MiB and 20 million pixels each, at most 16
+image segments a conversation. A picture is read as it is shown: one stored on its side with an EXIF orientation (a phone
+photo) is turned first; transparency is dropped (the pixels' own colour). Anything else, an `http(s)://` address
+included, is a 400 error that says what is accepted; the server does not fetch addresses. On a GPU the loader reads one
+small picture before the server takes requests, so the CUDA kernels built on first use (minutes on a machine that has not
+built them yet) are built at start, not during the first request.
+
 Concurrent requests share their image prefills: the requests waiting at a moment are prefilled as one batch (one tower call, the reader passes in a few groups of similar length, the final RWKV pass over common-length segments so every state ends exactly at its own prompt) in a worker thread, on its own CUDA stream so it overlaps the engine's decoding. `RWKVSERVE_READER_BATCH=0` returns to one prefill at a time, `RWKVSERVE_READER_STREAM=0` keeps the batches on the default stream. `benchmarks/decode_bench.py --reader DIR --images FILE.parquet` measures requests/s and latency at several concurrency levels through the API.
 
 Trained: one image in the first user message (text before the image: the reader sees the question; image first: it does not), text-only later turns. Several images in one message, images in later turns, system messages and thinking mode (`"chat_template_kwargs": {"enable_thinking": true}`) are served too; how well they work depends on what the checkpoint was trained with. Direct answers are the default.

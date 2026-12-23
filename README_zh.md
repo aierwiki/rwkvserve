@@ -175,6 +175,37 @@ rwkvserve-infer --model /path/to/model --prompt "你好" --stream
 rwkvserve-infer --model /path/to/model --chat
 ```
 
+### 7. 视觉读图器：导出、启动和带图请求
+
+用 `python -m rwkvtune.vision.reader.export` 导出的目录（冻结的官方 RWKV-7、冻结的 Qwen3.5 视觉塔和训练好的读图器）用同一个 `--model-path` 加载：
+
+```bash
+python -m rwkvtune.vision.reader.export --ckpt runs/reader/last.pt --qwen /path/to/Qwen3.5-0.8B \
+    --rwkv /path/to/rwkv7-g1m-1.5b.pth --out ./reader
+rwkvserve --model-path ./reader --model-name reader --enable-reasoning --port 8000
+```
+
+```python
+import base64
+from openai import OpenAI
+
+client = OpenAI(api_key="dummy", base_url="http://localhost:8000/v1")
+url = "data:image/png;base64," + base64.b64encode(open("screen.png", "rb").read()).decode()
+stream = client.chat.completions.create(
+    model="reader", temperature=0, max_tokens=512, stream=True,
+    messages=[{"role": "user", "content": [
+        {"type": "text", "text": "报错信息说了什么？"},                 # 问题在前，或图在前
+        {"type": "image_url", "image_url": {"url": url}},
+    ]}],
+    extra_body={"chat_template_kwargs": {"enable_thinking": True}},  # 打开思考；去掉这一行就直接作答
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta
+    print(getattr(delta, "reasoning_content", None) or delta.content or "", end="", flush=True)
+```
+
+图片：PNG、JPEG 或 WebP 的 data URL（`data:image/png;base64,...`），每张最多 8 MiB、2,000 万像素，一段对话最多 16 个图像段。图按显示的方向读：带 EXIF 方向标记、像素横着存的照片（手机拍的）先转正；透明通道去掉（用像素本身的颜色）。别的格式和 `http(s)://` 网址返回 400，错误信息里写明接受什么；服务端不去下载网址。在 GPU 上，加载时先读一张小图，第一次用到时才编译的 CUDA 内核（没编过的机器上要几分钟）在启动时编好，不会让第一个请求等。
+
 ## API 接口
 
 | 方法 | 路径 | 说明 |

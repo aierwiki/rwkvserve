@@ -270,6 +270,17 @@ class ReaderRunner:
             apply_pipeline(model, pipeline, pipeline_layers, first_extra_bytes=extra)
         return cls(VisionReaderRWKV(model, tower, official_tokenizer(), reader, recipe).eval(), device)
 
+    def warm_up(self) -> bool:
+        """Read one small picture and drop the state, before the first request (the server's loader calls it). On a GPU
+        the kernels that are built on first use (the vision tower's, the RWKV pass over an image segment's) are built
+        then: on a machine that had not built them yet the first request waited about a minute and a half for them
+        (an L4, 2026-12-23), longer than many clients wait. Nothing is kept: no state, no State Cache entry. Returns
+        whether it read (not on the CPU: nothing is built there on first use)."""
+        if self.device.type != "cuda":
+            return False
+        self.prefill(self.render(warm_up_messages()))
+        return True
+
     @property
     def model(self):
         return self.vr.rwkv
@@ -406,7 +417,7 @@ class ReaderRunner:
             with Image.open(BytesIO(payload)) as image:   # header only
                 if image.format != fmt or image.width * image.height > vision_chat.MAX_IMAGE_PIXELS:
                     raise ValueError("Image format or dimensions do not match the accepted limits")
-                size = image.size
+                size = vision_chat.shown_size(image)   # as decode_image turns it
         except (UnidentifiedImageError, OSError) as error:
             raise ValueError("Invalid inline image") from error
         return ImageRef(url, hashlib.sha256(payload).hexdigest(), "", False, size)
@@ -888,6 +899,18 @@ class PrefillBatcher:
         for stream in streams.values():
             stream.synchronize()
         return states
+
+
+def warm_up_messages():
+    """A question about a small grey picture (``ReaderRunner.warm_up``)."""
+    from PIL import Image
+    from rwkvserve.api.protocol import ChatMessage
+
+    buffer = BytesIO()
+    Image.new("RGB", (64, 64), (128, 128, 128)).save(buffer, "PNG")
+    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    return [ChatMessage(role="user", content=[{"type": "text", "text": "What is in the picture?"},
+                                              {"type": "image_url", "image_url": {"url": url}}])]
 
 
 def _parts(message):

@@ -45,13 +45,15 @@ def main():
     if is_vision_checkpoint(args.model):
         from PIL import Image
 
+        from rwkvserve.api.vision_chat import upright
+
         if not args.prompt or args.chat or args.stream:
             parser.error("Vision inference requires --prompt and uses one non-streaming answer")
         runner = VisionRunner.from_pretrained(args.model, device=args.device, dtype=args.precision)
         images = []
         for path in args.image:
             with Image.open(path) as image:
-                images.append(image.convert("RGB"))
+                images.append(upright(image).convert("RGB"))
         features = runner.encode_images(images) if images else ()
         print(runner.generate_from_features(args.prompt, features, args.max_tokens))
         return 0

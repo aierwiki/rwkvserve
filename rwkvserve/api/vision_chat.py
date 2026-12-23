@@ -27,7 +27,46 @@ def check_payload_size(data: str, payload: bytes = None) -> None:
         raise ValueError(f"Image payload exceeds {MAX_IMAGE_BYTES / 2 ** 20:g} MiB")
 
 
+EXIF_ORIENTATION = 0x0112
+
+
+def orientation(image) -> int:
+    """The EXIF orientation (1 to 8) a picture is shown with: a phone stores a photo as its sensor saw it and says in
+    this tag how to turn it. Read from what was parsed with the header (JPEG, WebP; a PNG's eXIf chunk when it comes
+    before the pixels): the pixels are not decoded for it, so the size of the picture as shown is known without them."""
+    from PIL import Image
+
+    raw = image.info.get("exif")
+    if not raw:
+        return 1
+    exif = Image.Exif()
+    try:
+        exif.load(raw)
+    except Exception:   # noqa: B902 - a broken EXIF block: the picture as it is stored
+        return 1
+    value = exif.get(EXIF_ORIENTATION, 1)
+    return value if isinstance(value, int) and 1 <= value <= 8 else 1
+
+
+def shown_size(image):
+    """(width, height) of the picture as it is shown (``orientation`` 5 to 8: turned by a quarter)."""
+    width, height = image.size
+    return (height, width) if orientation(image) >= 5 else (width, height)
+
+
+def upright(image):
+    """The picture as it is shown: turned and mirrored as its EXIF orientation says (``ImageOps.exif_transpose``,
+    with the orientation as ``orientation`` reads it)."""
+    from PIL import Image
+
+    turn = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM,
+            5: Image.Transpose.TRANSPOSE, 6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+            8: Image.Transpose.ROTATE_90}.get(orientation(image))
+    return image if turn is None else image.transpose(turn)
+
+
 def decode_image(url):
+    """The picture of an inline data URL as it is shown (``upright``), in RGB."""
     from PIL import Image, UnidentifiedImageError
 
     prefix, _, data = url.partition(",")
@@ -40,7 +79,7 @@ def decode_image(url):
         with Image.open(BytesIO(payload)) as image:
             if image.format != IMAGE_TYPES[prefix] or image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ValueError("Image format or dimensions do not match the accepted limits")
-            return image.convert("RGB")
+            return upright(image).convert("RGB")
     except (binascii.Error, UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
         raise ValueError("Invalid inline image") from error
 
