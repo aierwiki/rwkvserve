@@ -261,9 +261,9 @@ for chunk in stream:
     print(getattr(delta, "reasoning_content", None) or delta.content or "", end="", flush=True)
 ```
 
-Pictures: PNG, JPEG or WebP data URLs (`data:image/png;base64,...`), up to 8 MiB and 20 million pixels each, at most 16
-image segments a conversation (follow-up re-reads take only the room the conversation's own pictures leave, those
-sent later included). A picture is read as it is shown: one stored on its side with an EXIF orientation (a phone
+Pictures: PNG, JPEG or WebP data URLs (`data:image/png;base64,...`), up to 8 MiB and 20 million pixels each, at most 64
+image readings a conversation by default (`--reader-max-images`; follow-up re-reads take only the room the
+conversation's own pictures leave, those sent later included). A picture is read as it is shown: one stored on its side with an EXIF orientation (a phone
 photo) is turned first; transparency is dropped (the pixels' own colour). Anything else, an `http(s)://` address
 included, is a 400 error that says what is accepted; the server does not fetch addresses. On a GPU the loader reads one
 small picture before the server takes requests, so the CUDA kernels built on first use (minutes on a machine that has not
@@ -324,6 +324,10 @@ Vision reader (rwkv7_vision_reader):
                               An image-first message reads its images again after its text (default on:
                               trained readers gain, ~1.9k more positions per 1344x1344 image; --no-reader-reread
                               reads them once); a request's "reread" overrides it
+  --reader-max-images N       Image readings a conversation may have, re-reads included (default 64; above it
+                              a request gets a 400 that says so). A long conversation costs prefill time, not
+                              memory: the RWKV state is fixed, earlier turns come from the State Cache, and a
+                              prefill puts at most 16 images through the tower at once. YAML: reader_max_images
 
 Runtime:
   --device {auto,cuda,cpu,npu}    Compute device (default: auto)

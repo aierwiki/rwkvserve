@@ -180,8 +180,9 @@ def test_every_other_message_is_rendered_as_before(readers):
 
 
 def test_image_limit_counts_both_readings(readers):
-    """16 image segments a conversation: 8 images that are read twice."""
+    """16 image segments a conversation (the server's reader_max_images, 16 here): 8 images that are read twice."""
     runner = ReaderRunner(readers["plain"])
+    runner.max_images = 16
     urls = [data_url(32, 32, 40 + i) for i in range(9)]
     msg = lambda n: user(*[image_part(u) for u in urls[:n]], text_part("Which one?"))   # noqa: E731
     assert len(runner.render(msg(8), reread=True).images) == 16 and len(runner.render(msg(9)).images) == 9

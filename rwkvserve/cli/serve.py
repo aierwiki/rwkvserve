@@ -367,6 +367,17 @@ Use --pp N to split each model's layers across N GPUs in one process:
              "A request's \"reread\" overrides it. Also the YAML key reader_reread",
     )
 
+    reader_group.add_argument(
+        "--reader-max-images",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Image readings a conversation may have, its images and their re-reads (default 64; a request above it "
+             "gets a 400 saying so). The RWKV state has a fixed size, earlier turns come from the State Cache and a "
+             "prefill puts at most 16 images through the tower at once: a long conversation costs prefill time, not "
+             "memory. Also the YAML key reader_max_images",
+    )
+
     runtime_group = parser.add_argument_group("Runtime arguments")
     runtime_group.add_argument(
         "--device",
@@ -677,6 +688,10 @@ Use --pp N to split each model's layers across N GPUs in one process:
             config.reader_reread = args.reader_reread
         if args.reader_reread_followup is not None:
             config.reader_reread_followup = args.reader_reread_followup
+        if args.reader_max_images is not None:
+            if args.reader_max_images < 1:
+                parser.error("--reader-max-images must be at least 1")
+            config.reader_max_images = args.reader_max_images
 
     api_keys = args.api_keys or []
     log_requests = args.log_requests

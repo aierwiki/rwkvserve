@@ -182,8 +182,10 @@ def test_the_image_limit(readers):
     """16 image segments a conversation: a follow-up question re-reads the most recent images that fit, or none
     (its turn is then text, as without the option); it never fails. A later message with images of its own keeps
     their room: the follow-ups before it re-read only what is left (until 2026-12-23 it counted every reading before
-    it, and a conversation whose follow-ups had used the room failed at its next image, and at every message after)."""
+    it, and a conversation whose follow-ups had used the room failed at its next image, and at every message after).
+    The limit is the server's (reader_max_images, default 64): 16 here."""
     runner = ReaderRunner(readers["plain"])
+    runner.max_images = 16
     a = image_part(IMG_A)
     conv = [user(text_part("Q0"), a)]
     for t in range(1, 17):

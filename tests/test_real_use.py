@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageOps
 
 from rwkvserve.api.api_server import create_app
+from rwkvserve.api.model_manager import ModelConfig, ModelManager
 from rwkvserve.api.protocol import ChatMessage
 from rwkvserve.api.vision_chat import decode_image, orientation, shown_size
 from rwkvserve.inference.vision_reader import ReaderRunner, warm_up_messages
@@ -140,6 +141,7 @@ def test_follow_up_rereads_leave_room_for_pictures_sent_later(rand):
     room of pictures sent later: a screenshot every fourth message failed at the 17th ("Use up to 16 images per
     conversation"), and so did every message after it (2026-12-23)."""
     runner = ReaderRunner(rand)
+    runner.max_images = 16   # the limit of 2026-12-23 (the server's reader_max_images, default 64)
     renders = [runner.render(m, reread_followup="last") for m in long_conversation(24)]
     for turn, r in enumerate(renders, 1):
         own = [m for m in long_conversation(24)[turn - 1] if m.role == "user" and not isinstance(m.content, str)]
@@ -154,5 +156,133 @@ def test_the_pictures_a_conversation_sends_itself_are_still_limited(rand):
     runner = ReaderRunner(rand)
     content = [{"type": "text", "text": "Compare them."}] + [
         {"type": "image_url", "image_url": {"url": s_data_url(i)}} for i in range(runner.max_images + 1)]
-    with pytest.raises(ValueError, match="Use up to 16 images per conversation"):
+    with pytest.raises(ValueError, match="Use up to 64 images per conversation: .*--reader-max-images N.*reader_max_images"):
         runner.render([ChatMessage(role="user", content=content)])
+
+
+# ---------------------------------------------------------------------------------------------- the image limit
+def screenshot_conversation(turns):
+    """A new picture in every user message, before its question (the agent case); the messages up to each turn."""
+    conv, out = [], []
+    for turn in range(1, turns + 1):
+        conv.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": s_data_url(100 + turn)}},
+                                                 {"type": "text", "text": f"What changed in step {turn}?"}]})
+        out.append(list(conv))
+        conv.append({"role": "assistant", "content": f"Step {turn} is done."})
+    return out
+
+
+def test_a_new_screenshot_in_every_turn(rand):
+    """20 turns, a new picture first in each (read twice: before and after the question), default settings: every
+    turn is answered, and each rendering starts with the one before (the cached prefix). At the old limit of 16
+    readings the 9th turn failed."""
+    runner = ReaderRunner(rand)
+    conversations = screenshot_conversation(20)
+    renders = [runner.render([ChatMessage(**m) for m in conv], reread=True, reread_followup="last")
+               for conv in conversations]
+    assert len(renders[-1].images) == 40 <= runner.max_images
+    for a, b in zip(renders, renders[1:]):
+        assert b.keys[:len(a.keys)] == a.keys
+    with app_client(runner) as client:
+        for conv in conversations:
+            assert chat(client, conv)["choices"][0]["finish_reason"] in ("stop", "length")
+    old = ReaderRunner(rand)
+    old.max_images = 16
+    with pytest.raises(ValueError, match="up to 16 images"):
+        old.render([ChatMessage(**m) for m in conversations[8]], reread=True)
+
+
+def test_the_limit_is_a_server_setting(tmp_path, monkeypatch, rand):
+    import sys
+    import yaml
+    import rwkvserve.cli.serve as serve
+    from rwkvserve.engine.data_parallel import DataParallelEngine
+
+    assert ModelConfig(name="a", path="/a", device="cpu").reader_max_images == 64
+    assert ModelConfig.from_dict({"name": "a", "path": "/a", "device": "cpu", "reader_max_images": 8}).reader_max_images == 8
+    for bad in (0, -3, True, 2.5, "8"):
+        with pytest.raises(ValueError, match="reader_max_images"):
+            ModelConfig(name="a", path="/a", device="cpu", reader_max_images=bad)
+    # the model manager gives a reader its config's limit; a runner registered without a config keeps its own
+    runner = ReaderRunner(rand)
+    ModelManager().register_reader_runner("a", runner, config=ModelConfig(name="a", path="", device="cpu",
+                                                                           reader_max_images=5))
+    assert runner.max_images == 5
+    own = ReaderRunner(rand)
+    own.max_images = 7
+    ModelManager().register_reader_runner("b", own)
+    assert own.max_images == 7
+    # every data-parallel worker gets it
+    engine = DataParallelEngine(str(tmp_path), "r", [0, 1], device="cpu", reader_max_images=12)   # not started
+    assert engine.worker_config.reader_max_images == 12
+    # the command's flag and the YAML key
+    seen = []
+
+    def fake_create_app(models=None, **kwargs):
+        seen.append(models)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(serve, "create_app", fake_create_app)
+    model_file = tmp_path / "models.yaml"
+    model_file.write_text(yaml.safe_dump({"models": [{"name": "r", "path": str(tmp_path), "reader_max_images": 20}]}))
+
+    def limits(*argv):
+        monkeypatch.setattr(sys, "argv", ["rwkvserve", "--device", "cpu", *argv])
+        assert serve.main() == 0
+        return [c.reader_max_images for c in seen.pop()]
+
+    assert limits("--model-path", str(tmp_path)) == [64]
+    assert limits("--model-path", str(tmp_path), "--reader-max-images", "100") == [100]
+    assert limits("--model-config", str(model_file)) == [20]
+    assert limits("--model-config", str(model_file), "--reader-max-images", "30") == [30]
+    monkeypatch.setattr(sys, "argv", ["rwkvserve", "--model-path", str(tmp_path), "--reader-max-images", "0"])
+    with pytest.raises(SystemExit):
+        serve.main()
+
+
+def test_text_requests_do_not_depend_on_the_limit(rand):
+    text = [{"role": "user", "content": "Hello there, how are you?"}]
+    answers = []
+    for limit in (1, 16, 64):
+        runner = ReaderRunner(rand)
+        runner.max_images = limit
+        assert runner.render([ChatMessage(**m) for m in text]).keys == ReaderRunner(rand).render(
+            [ChatMessage(**m) for m in text]).keys
+        with app_client(runner) as client:
+            answers.append(chat(client, text)["choices"][0]["message"]["content"])
+    assert answers[0] == answers[1] == answers[2]
+
+
+def test_a_prefill_of_many_images_goes_in_pieces(rand):
+    """A conversation prefilled from its start with 40 images (after a cache eviction, say): at most batch_images images
+    per tower call and per batched prefill, the pieces chained by their states; the state is the one prefilled at once,
+    up to floating-point rounding."""
+    conv = [ChatMessage(**m) for m in screenshot_conversation(20)[-1]]
+    states, calls = {}, {}
+    class Counted:
+        """The tower, counting the images of every call."""
+        def __init__(self, tower):
+            self.tower, self.calls = tower, []
+
+        def __call__(self, images, prepared=None):
+            self.calls.append(len(images) if images is not None else int(prepared["image_grid_thw"].shape[0]))
+            return self.tower(images, prepared=prepared) if prepared is not None else self.tower(images)
+
+        def __getattr__(self, name):
+            return getattr(self.tower, name)
+
+    for limit in (16, 64):
+        runner = ReaderRunner(rand)
+        runner.batch_images = limit
+        tower = runner.vr.tower
+        runner.vr.tower = counted = Counted(tower)
+        try:
+            states[limit] = runner.prefill(runner.render(conv, reread=True))
+        finally:
+            runner.vr.tower = tower
+        calls[limit] = counted.calls
+    assert max(calls[16]) <= 16 and sum(calls[16]) == 20 and calls[64] == [20]   # 20 distinct pictures, 40 readings
+    a, b = states[16], states[64]
+    for la, lb in zip(a, b):
+        for k in la:
+            assert (la[k] - lb[k]).norm() <= 1e-5 * lb[k].norm() + 1e-7

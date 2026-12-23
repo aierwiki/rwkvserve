@@ -342,6 +342,7 @@ def _worker_stats(loaded, tasks) -> Dict[str, Any]:
     if hasattr(loaded.chat_service, "reread_followup"):   # a vision reader's re-read settings (requests may override)
         out["reader_reread"] = {"reread": loaded.chat_service.reread,
                                 "reread_followup": loaded.chat_service.reread_followup}
+        out["reader_max_images"] = runner.max_images if runner is not None else None
     if loaded.pipeline is not None:
         out["pipeline"] = loaded.pipeline.describe()
     out["gpu_memory"] = gpu_memory()
@@ -396,14 +397,15 @@ class DataParallelEngine:
         worker_threads: Optional[int] = None,
         reader_reread: bool = True,
         reader_reread_followup: str = "last",
+        reader_max_images: int = 64,
     ):
         """engine_options: extra RWKVEngine arguments (e.g. cuda_graph, cuda_graph_sizes). device: "cuda" (one GPU
         per worker) or "cpu" (tests). worker_init: see the module docstring. affinity_slack: in-flight requests a
         conversation's worker may have above the least loaded one before the conversation moves (default
         max_batch_size // 4, at least 1). pp_size: pipeline stages per worker (gpu_ids taken pp_size at a time);
         pp_layers: layers per stage. worker_threads: intra-op CPU threads per worker (default: see the module
-        docstring). reader_reread / reader_reread_followup: a vision reader's re-read settings in every worker
-        (ModelConfig's fields of the same names and defaults: both on)."""
+        docstring). reader_reread / reader_reread_followup / reader_max_images: a vision reader's re-read settings and
+        image limit in every worker (ModelConfig's fields of the same names and defaults)."""
         from rwkvserve.api.model_manager import ModelConfig
 
         if not gpu_ids:
@@ -442,6 +444,7 @@ class DataParallelEngine:
             engine_kwargs=options, pp_size=pp_size, pp_devices=pp_devices,
             pp_layers=list(pp_layers) if pp_layers else None,
             reader_reread=reader_reread, reader_reread_followup=reader_reread_followup,
+            reader_max_images=reader_max_images,
         )
         self.reasoning_parser = reasoning_parser
         self.worker_init = worker_init if worker_init is not None else os.environ.get(WORKER_INIT_ENV) or None
@@ -496,7 +499,8 @@ class DataParallelEngine:
             enable_lora=config.enable_lora, lora_modules=config.lora_modules, reasoning_parser=reasoning_parser,
             pp_size=config.stages, pp_layers=config.pp_layers,
             worker_threads=getattr(config, "dp_worker_threads", None),
-            reader_reread=config.reader_reread, reader_reread_followup=config.reader_reread_followup, **kwargs,
+            reader_reread=config.reader_reread, reader_reread_followup=config.reader_reread_followup,
+            reader_max_images=config.reader_max_images, **kwargs,
         )
 
     def _gpus(self, rank: int) -> str:

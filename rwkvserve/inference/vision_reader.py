@@ -84,7 +84,7 @@ import os
 import threading
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
@@ -216,8 +216,8 @@ class ImagePositionsWarning(RuntimeWarning):
 class ReaderRunner:
     """Renders chat messages in the reader's training format and prefills image segments into an RWKV state."""
 
-    max_images = 16          # per conversation
-    batch_images = 16        # images per batched prefill
+    max_images = 64          # image readings per conversation (the server's reader_max_images; until 2026-12-23: 16)
+    batch_images = 16        # images per batched prefill, and per tower call
     batch_positions = 32768  # final-pass positions per batched prefill
     pass_tokens = 16384      # rows x positions per RWKV call inside a batch (activation memory)
     group_overhead = 2048    # reader groups: one more group costs about this many padded positions
@@ -390,7 +390,10 @@ class ReaderRunner:
                         W = strip if reading or again else 0
                         for url in urls:
                             if len(out.images) == self.max_images:
-                                raise ValueError(f"Use up to {self.max_images} images per conversation")
+                                raise ValueError(
+                                    f"Use up to {self.max_images} images per conversation: this server reads at most "
+                                    f"that many (a follow-up's re-reads included) and can be started with more "
+                                    f"(rwkvserve --reader-max-images N, or reader_max_images in the model YAML)")
                             if url not in seen_urls:
                                 seen_urls[url] = self._inspect(url)
                             ref = seen_urls[url]
@@ -496,7 +499,55 @@ class ReaderRunner:
     @torch.no_grad()
     def prefill_batch(self, jobs: List[PrefillJob]) -> List[List[Dict[str, torch.Tensor]]]:
         """``prefill`` of several requests at once (same states as one at a time, up to floating-point batch effects:
-        see the module docstring). Returns one state (per layer {name: tensor}, no batch dim) per job."""
+        see the module docstring). Returns one state (per layer {name: tensor}, no batch dim) per job.
+        A job whose span holds more images or final-pass positions than one batched prefill takes (``batch_images``,
+        ``batch_positions``) is prefilled in consecutive pieces of at most that many, each from the state the one
+        before it ends with (``_pieces``): a conversation prefilled from its start (after a cache eviction, or when a
+        new image displaced earlier re-reads) does not put all its images through the tower and the reader at once,
+        so the memory of a prefill does not grow with the images of a conversation. The same state, up to
+        floating-point rounding."""
+        pieces = [self._pieces(job) for job in jobs]
+        if all(p is None for p in pieces):
+            return self._prefill_together(jobs)
+        out: List[Any] = [None] * len(jobs)
+        fitting = [i for i, p in enumerate(pieces) if p is None]
+        if fitting:
+            for i, state in zip(fitting, self._prefill_together([jobs[i] for i in fitting])):
+                out[i] = state
+        for i, chain in enumerate(pieces):
+            if chain is not None:
+                state = jobs[i].state
+                for piece in chain:
+                    state = self._prefill_together([replace(piece, state=state)])[0]
+                out[i] = state
+        return out
+
+    def _pieces(self, job: PrefillJob) -> Optional[List[PrefillJob]]:
+        """The consecutive jobs a job too large for one batched prefill is cut into (``prefill_batch``), or None when
+        it fits. Each piece ends where an image segment ends (its closing boundary vectors included) and holds at most
+        ``batch_images`` images and ``batch_positions`` positions (at least one image); the last one ends where the job
+        does. The pieces' states are to be chained: each is given the state of the one before."""
+        images, positions = self.job_size(job)
+        if images <= self.batch_images and positions <= self.batch_positions:
+            return None
+        rendered, keys = job.rendered, job.rendered.keys
+        cuts, count, used, at = [], 0, 0, job.start
+        for i in range(job.start, job.stop):
+            if i not in rendered.image_at:
+                continue
+            end = i + 2 if i + 1 < len(keys) and isinstance(keys[i + 1], tuple) and keys[i + 1][0] == "close" else i + 1
+            ref = rendered.images[rendered.image_at[i]]
+            size = sum(map(_key_positions, keys[at:end])) + sum(self.image_positions(ref.size))   # since the last end
+            if count and (count + 1 > self.batch_images or used + size > self.batch_positions):
+                cuts.append(at)   # a piece ends where the image before this one ends
+                count, used = 0, 0
+            count, used, at = count + 1, used + size, end
+        bounds = [job.start] + cuts
+        pieces = [PrefillJob(replace(rendered, last_image_end=b), a, None, job.pixels) for a, b in zip(bounds, cuts)]
+        return pieces + [replace(job, start=bounds[-1], state=None)]
+
+    def _prefill_together(self, jobs: List[PrefillJob]) -> List[List[Dict[str, torch.Tensor]]]:
+        """``prefill_batch`` of jobs that fit in one batched prefill."""
         vr = self.vr
         spans = [self._span_refs(job.rendered, job.start) for job in jobs]
         with self._lock:
@@ -536,18 +587,21 @@ class ReaderRunner:
             return self._final_pass(items)
 
     def _tower(self, pixels: Dict[str, Any]) -> Dict[str, torch.Tensor]:
-        """{sha: grid [h, w, d]} from {sha: decoded image or tower-prepared tensors} (one tower call)."""
-        if not pixels:   # a span without an image: the closing boundary vectors after a state that has the image
-            return {}
-        shas = list(pixels)
-        values = [pixels[sha] for sha in shas]
-        if values and all(isinstance(v, dict) for v in values):
-            prepared = {"pixel_values": torch.cat([v["pixel_values"] for v in values]),
-                        "image_grid_thw": torch.cat([v["image_grid_thw"] for v in values])}
-            grids = self.vr.tower(None, prepared=prepared)
-        else:
-            grids = self.vr.tower(values)
-        return dict(zip(shas, grids))
+        """{sha: grid [h, w, d]} from {sha: decoded image or tower-prepared tensors}: at most ``batch_images`` images
+        per tower call."""
+        out = {}
+        shas = list(pixels)   # none: a span without an image (the closing boundary vectors after a state that has it)
+        for at in range(0, len(shas), self.batch_images):
+            some = shas[at:at + self.batch_images]
+            values = [pixels[sha] for sha in some]
+            if all(isinstance(v, dict) for v in values):
+                prepared = {"pixel_values": torch.cat([v["pixel_values"] for v in values]),
+                            "image_grid_thw": torch.cat([v["image_grid_thw"] for v in values])}
+                grids = self.vr.tower(None, prepared=prepared)
+            else:
+                grids = self.vr.tower(values)
+            out.update(zip(some, grids))
+        return out
 
     def _groups(self, lengths: List[int]) -> List[List[int]]:
         """Partition of the indices into groups padded to their longest member: minimises the padded positions

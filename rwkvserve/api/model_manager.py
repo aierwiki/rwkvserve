@@ -78,6 +78,11 @@ class ModelConfig:
     # one) or "off". Other models ignore both.
     reader_reread: bool = True
     reader_reread_followup: str = "last"
+    # The image readings a conversation may have (its images, and the follow-up and same-message re-reads); a request
+    # above it gets a 400 that says so. The RWKV state has a fixed size and earlier turns come from the State Cache,
+    # and a prefill puts at most ReaderRunner.batch_images images through the tower at once, so a long conversation
+    # costs prefill time, not memory. Until 2026-12-23 it was 16 and fixed.
+    reader_max_images: int = 64
 
     def __post_init__(self):
         if self.device == "auto":
@@ -86,6 +91,9 @@ class ModelConfig:
         if not isinstance(self.reader_reread, bool):
             raise ValueError(f"reader_reread must be true or false, not {self.reader_reread!r}")
         self.reader_reread_followup = followup_setting(self.reader_reread_followup, "reader_reread_followup")
+        if isinstance(self.reader_max_images, bool) or not isinstance(self.reader_max_images, int) \
+                or self.reader_max_images < 1:
+            raise ValueError(f"reader_max_images must be a positive integer, not {self.reader_max_images!r}")
         if self.pp_devices and len(self.pp_devices) > 1 and self.pp_size == 1:
             self.pp_size = len(self.pp_devices)
 
@@ -187,6 +195,7 @@ class ModelConfig:
             dp_worker_threads=config_dict.get("dp_worker_threads"),
             reader_reread=config_dict.get("reader_reread", True),
             reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
+            reader_max_images=config_dict.get("reader_max_images", 64),
         )
 
     @property
@@ -299,14 +308,18 @@ class ModelManager:
     def register_reader_runner(self, name: str, runner: Any, *, config: Optional[ModelConfig] = None) -> LoadedModel:
         """Register a loaded vision reader (``rwkv7_vision_reader``): its RWKV runs in a normal engine, image
         segments are prefilled by the runner. The chat service's re-read layouts come from the config
-        (reader_reread / reader_reread_followup; default: follow-up re-read "last", same-message re-read on)."""
+        (reader_reread / reader_reread_followup; default: follow-up re-read "last", same-message re-read on), and
+        so does its image limit (reader_max_images) when a config is given; without one the runner keeps its own."""
         from rwkvserve.api.reader_chat import ReaderChatService
 
         if name in self._models:
             raise ValueError(f"Model '{name}' is already loaded")
+        if config is not None:
+            runner.max_images = config.reader_max_images
         config = config or ModelConfig(name=name, path="", device=str(runner.device), max_batch_size=32)
         print(f"Vision reader re-read: follow-up {config.reader_reread_followup}, "
-              f"same message {'on' if config.reader_reread else 'off'} (requests may override)")
+              f"same message {'on' if config.reader_reread else 'off'} (requests may override); "
+              f"up to {runner.max_images} image readings a conversation")
         loaded = self._build_engine_services(config, runner.model, runner.tokenizer, ReaderChatService,
                                              runner=runner, reread=config.reader_reread,
                                              reread_followup=config.reader_reread_followup)
@@ -578,6 +591,7 @@ class ModelManager:
             path: /path/to/reader_export
             reader_reread_followup: last   # vision readers: off / last / all (default last)
             reader_reread: true            # vision readers (default true; false: read image-first once)
+            reader_max_images: 64          # vision readers: image readings per conversation (default 64)
 
         default_model: model1  # optional
         ```
