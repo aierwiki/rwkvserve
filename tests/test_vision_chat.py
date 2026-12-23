@@ -83,6 +83,16 @@ def test_reject_non_inline_image():
         assert response.json()["type"] == "invalid_request_error"
 
 
+def test_reject_tools():
+    tool = {"type": "function", "function": {"name": "zoom"}}
+    with TestClient(create_app(vision_runners={"visual": FixtureRunner()})) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "visual", "messages": [{"role": "user", "content": "hello"}], "temperature": 0, "tools": [tool],
+        })
+        assert response.status_code == 400
+        assert "tools" in response.json()["message"]
+
+
 def test_region_requests_preserve_order_and_share_identical_decoded_pixels():
     class RegionRunner(FixtureRunner):
         def encode_image_regions(self, images, regions):

@@ -9,9 +9,10 @@ Uses RWKVEngine for Continuous Batching, supporting:
 - State Cache: Accelerate similar requests
 - response_format: JSON Schema structured output constraints
 - thinking: a reply whose prompt opens a think block always gets an answer, "thinking_budget" limits the thinking
+- tools: function calls, their results in the conversation and tool_choice (rwkvserve.api.tools)
 
 Subclasses (vision readers) override ``_prepare_prompt`` only; sampling, streaming
-and response assembly are shared.
+and response assembly are shared. The messages it gets never have anything of a tool.
 """
 
 import asyncio
@@ -26,10 +27,13 @@ from rwkvserve.api.protocol import (
     ChatCompletionStreamResponseChoice,
     ChatMessage,
     DeltaMessage,
+    DeltaToolCall,
     ErrorResponse,
+    ToolCallDeltaMessage,
     UsageInfo,
 )
 from rwkvserve.api.serving_engine import ServingEngine
+from rwkvserve.api.tools import ToolCallParser, ToolPrompt, prepare_tools, tool_format_setting, uses_tools
 from rwkvserve.engine.core import RWKVEngine
 from rwkvserve.inference.structured_output import (
     create_enforcer,
@@ -54,6 +58,24 @@ class PreparedPrompt:
     # when the prompt already opened the think block). Not empty: the reply is also guarded, so
     # that it cannot end inside the block without an answer (rwkvserve.inference.think_guard).
     reasoning_prefix: str = ""
+    # The functions the reply may call, and the beginning of a call for a reply that has to be one: the prompt ends
+    # with it, or, when it opens a think block, the guard writes it after the thinking.
+    tool_names: List[str] = field(default_factory=list)
+    opener: str = ""
+
+    @property
+    def begun(self) -> str:
+        """The part of the reply that is in the prompt."""
+        return "" if self.reasoning_prefix else self.opener
+
+
+def extra_field(request, name: str) -> Optional[Any]:
+    """A field the request carries beyond the OpenAI ones: at the top level of the body (``model_extra``), else in
+    ``extra_body``; None when absent or null."""
+    for source in (request.model_extra or {}, request.extra_body or {}):
+        if source.get(name) is not None:
+            return source[name]
+    return None
 
 
 class AsyncChatCompletionService(ServingEngine):
@@ -69,12 +91,16 @@ class AsyncChatCompletionService(ServingEngine):
         *args,
         state_cache: Optional["StateCache"] = None,
         reasoning_parser: Optional["ReasoningParser"] = None,
+        tool_format: str = "json",
         **kwargs,
     ):
+        """tool_format: how function calls are written in the prompt (rwkvserve.api.tools); a request's own
+        "tool_format" overrides it."""
         super().__init__(*args, **kwargs)
         self.engine = engine
         self.state_cache = state_cache
         self.reasoning_parser = reasoning_parser
+        self.tool_format = tool_format_setting(tool_format)
         self._think_tokens: Dict[Any, ThinkTokens] = {}
 
     async def start(self):
@@ -119,18 +145,47 @@ class AsyncChatCompletionService(ServingEngine):
         which the block is closed, absent or null: no limit) is a non-negative integer, else ValueError (HTTP 400)."""
         if not prepared.reasoning_prefix or not getattr(self.tokenizer, "idx2token", None):
             return None
-        budget = None
-        for source in (request.model_extra or {}, request.extra_body or {}):
-            if source.get("thinking_budget") is not None:
-                budget = source["thinking_budget"]
-                break
+        budget = extra_field(request, "thinking_budget")
         if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
             raise ValueError(f"thinking_budget must be a non-negative integer, not {budget!r}")
         key = (tuple(prepared.extra_stop), tuple(prepared.stop_token_ids))
         if key not in self._think_tokens:
             self._think_tokens[key] = ThinkTokens(self.tokenizer, prepared.extra_stop,
                                                   [*prepared.stop_token_ids, self.tokenizer.eos_token_id])
-        return lambda: ThinkGuard(self._think_tokens[key], budget)
+        then = self.tokenizer.encode("\n" + prepared.opener) if prepared.opener else ()
+        return lambda: ThinkGuard(self._think_tokens[key], budget, then)
+
+    def _tools(self, request: ChatCompletionRequest) -> Optional[ToolPrompt]:
+        """The request's tools, calls and results as prompt text; None: it has nothing to do with tools."""
+        if not uses_tools(request):
+            return None
+        tool_format = extra_field(request, "tool_format")
+        tools = prepare_tools(request.messages, request.tools, request.tool_choice,
+                              self.tool_format if tool_format is None else tool_format_setting(tool_format))
+        if tools.names and request.response_format is not None and request.response_format.type != "text":
+            raise ValueError("response_format constrains the whole reply and leaves no room for a function call: "
+                             "send it without tools, or with tool_choice \"none\"")
+        return tools
+
+    def _open_call(self, prepared: PreparedPrompt) -> None:
+        """Put the beginning of the call at the end of the prompt: "Assistant: ```json"."""
+        prompt = self.tokenizer.encode(prepared.prompt) if isinstance(prepared.prompt, str) else prepared.prompt
+        space = " " if self.tokenizer.decode(prompt[-1:]).endswith(":") else ""
+        ids = self.tokenizer.encode(space + prepared.begun)
+        prepared.prompt = [*prompt, *ids]
+        prepared.prompt_tokens += len(ids)
+        if prepared.engine_kwargs.get("cache_key") is not None:
+            prepared.engine_kwargs["cache_key"] = [*prepared.engine_kwargs["cache_key"], *ids]
+
+    def _call_parsers(self, prepared: PreparedPrompt, n: int) -> Optional[List[ToolCallParser]]:
+        """What finds the function calls in each of n replies; None for a request that offers no functions."""
+        if not prepared.tool_names:
+            return None
+        thinking = bool(prepared.reasoning_prefix) and self.reasoning_parser is None   # else it gets the answer only
+        parsers = [ToolCallParser(prepared.tool_names, thinking) for _ in range(n)]
+        for parser in parsers:
+            parser.feed(prepared.begun)
+        return parsers
 
     async def create_chat_completion(
         self,
@@ -139,7 +194,7 @@ class AsyncChatCompletionService(ServingEngine):
         """
         Create a chat completion.
 
-        Supports n=1, n>1, streaming, and response_format (JSON Schema).
+        Supports n=1, n>1, streaming, response_format (JSON Schema) and tools (function calls).
         """
         error = self.validate_request_params(
             temperature=request.temperature,
@@ -176,7 +231,14 @@ class AsyncChatCompletionService(ServingEngine):
             )
 
         try:
+            tools = self._tools(request)
+            if tools is not None:
+                request = request.model_copy(update={"messages": tools.messages})
             prepared = await self._prepare_prompt(request)
+            if tools is not None:
+                prepared.tool_names, prepared.opener = tools.names, tools.opener
+                if prepared.begun:
+                    self._open_call(prepared)
             # A JSON enforcer holds the slot: the output is constrained from its first token.
             think_guard = self._think_guard(request, prepared) if enforcer is None else None
         except ValueError as e:
@@ -239,13 +301,14 @@ class AsyncChatCompletionService(ServingEngine):
 
         Each chunk carries the delta of one sequence. When reasoning is enabled,
         the delta has reasoning_content during the thinking phase and content after
-        </think>.
+        </think>. A function call is sent in one piece, as tool_calls, once it is complete.
         """
         n = len(seq_ids)
         index = {seq_id: i for i, seq_id in enumerate(seq_ids)}
         finished = set()
         texts = [""] * n
         ids: List[List[int]] = [[] for _ in range(n)]
+        parsers = self._call_parsers(prepared, n)
         try:
             chunk = ChatCompletionStreamResponse(
                 id=request_id,
@@ -266,20 +329,32 @@ class AsyncChatCompletionService(ServingEngine):
                     yield f"data: {{\"error\": {error.model_dump_json()}}}\n\n"
                     break
                 reasoning, content = self._split_reasoning_delta(
-                    prepared.reasoning_prefix, texts[i], delta.text, ids[i], delta.token_ids)
+                    prepared.reasoning_prefix or prepared.begun, texts[i], delta.text, ids[i], delta.token_ids)
                 texts[i] += delta.text
                 ids[i] += delta.token_ids
-                if reasoning is None and content is None:
-                    if delta.finish_reason is None:
+                finish_reason = delta.finish_reason
+                calls = ()
+                if parsers is not None:
+                    content, calls = parsers[i].feed(content or "", end=finish_reason is not None)
+                    content = content or None
+                    if finish_reason == "stop" and parsers[i].count:
+                        finish_reason = "tool_calls"
+                if reasoning is None and content is None and not calls:
+                    if finish_reason is None:
                         continue  # nothing visible yet (held-back bytes or a partial stop string)
                     content = ""
+                message = DeltaMessage(content=content, reasoning_content=reasoning)
+                if calls:
+                    first = parsers[i].count - len(calls)
+                    message = ToolCallDeltaMessage(**dict(message), tool_calls=[
+                        DeltaToolCall(index=k, **dict(call)) for k, call in enumerate(calls, first)])
                 chunk = ChatCompletionStreamResponse(
                     id=request_id,
                     model=model_name,
                     choices=[ChatCompletionStreamResponseChoice(
                         index=i,
-                        delta=DeltaMessage(content=content, reasoning_content=reasoning),
-                        finish_reason=delta.finish_reason,
+                        delta=message,
+                        finish_reason=finish_reason,
                     )],
                 )
                 yield f"data: {chunk.model_dump_json()}\n\n"
@@ -303,7 +378,7 @@ class AsyncChatCompletionService(ServingEngine):
         n = len(seq_ids)
         index = {seq_id: i for i, seq_id in enumerate(seq_ids)}
         texts = [""] * n
-        counts = [0] * n
+        ids: List[List[int]] = [[] for _ in range(n)]
         reasons: List[Optional[str]] = [None] * n
         try:
             while any(r is None for r in reasons):
@@ -313,7 +388,7 @@ class AsyncChatCompletionService(ServingEngine):
                     reasons[i] = "error"
                     raise RuntimeError(f"Generation failed: {delta.error}")
                 texts[i] += delta.text
-                counts[i] += len(delta.token_ids)
+                ids[i] += delta.token_ids
                 reasons[i] = delta.finish_reason
         finally:
             for seq_id, reason in zip(seq_ids, reasons):
@@ -321,10 +396,21 @@ class AsyncChatCompletionService(ServingEngine):
                     self.engine.abort_request(seq_id)
 
         choices = []
+        parsers = self._call_parsers(prepared, n)
         for i, text in enumerate(texts):
             reasoning_content = None
             content = text
-            if self.reasoning_parser is not None:
+            calls = ()
+            if parsers is not None:
+                # Split as a stream is: a call may have a think block in its arguments, which is no reasoning.
+                reasoning_content, content = self._split_reasoning_delta(
+                    prepared.reasoning_prefix or prepared.begun, "", text, [], ids[i])
+                reasoning_content = (reasoning_content or "").strip() or None
+                text, calls = parsers[i].feed(content or "", end=True)
+                content = text or (None if calls else "")
+                if calls and reasons[i] == "stop":
+                    reasons[i] = "tool_calls"
+            elif self.reasoning_parser is not None:
                 reasoning_content, content = self.reasoning_parser.extract_reasoning_content(
                     prepared.reasoning_prefix + text)
             choices.append(
@@ -334,12 +420,13 @@ class AsyncChatCompletionService(ServingEngine):
                         role="assistant",
                         content=content,
                         reasoning_content=reasoning_content,
+                        tool_calls=calls or None,
                     ),
                     finish_reason=reasons[i],
                 )
             )
 
-        completion_tokens = sum(counts)
+        completion_tokens = sum(map(len, ids))
         return ChatCompletionResponse(
             id=request_id,
             model=model_name,

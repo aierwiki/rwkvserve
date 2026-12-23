@@ -16,6 +16,7 @@
 - **State Cache** — Trie-based prefix-level state caching for accelerated repeated-prefix inference
 - **LoRA Adapter** — Load LoRA adapters and serve them online (vLLM-style `--enable-lora --lora-modules name=path`)
 - **Reasoning Output** — Thinking mode support (`<think>...</think>`), separates reasoning from the final answer via `reasoning_content` field
+- **Tool Calls** — OpenAI `tools`, `tool_choice`, `tool_calls` and `tool` messages, in the official RWKV-7 G1 function call formats, for text models and vision readers, with streaming
 - **Data Parallel** — One worker process per GPU (text models with their LoRA adapters, vision reader checkpoints); requests go to the worker with the fewest in flight, and the next turn of a conversation stays on the GPU whose State Cache holds it (`/dp/stats`; check a box with `benchmarks/dp_check.py`)
 - **Pipeline Parallel** — One model's layers split across several GPUs in one process (`--pp N`), for models larger than one GPU; outputs bit-identical to one GPU; combines with data parallelism (`--gpus 0,1,2,3 --pp 2`), the State Cache, LoRA, vision readers and CUDA graphs (check a box with `benchmarks/pp_check.py`)
 - **Multi-Model** — Serve multiple models simultaneously, auto-routed by the `model` field
@@ -219,6 +220,40 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+### Tool calls
+
+`/v1/chat/completions` takes OpenAI's `tools` and `tool_choice` (`"none"`, `"auto"`, `"required"` or a named function), assistant messages with `tool_calls`, and `tool` messages with a string or a list of text parts (for vision readers also image parts). Calls come back as `message.tool_calls`, streamed as `delta.tool_calls` (each call in one piece, ordinary text without delay), with `finish_reason` `"tool_calls"`.
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "rwkv-7",
+    "messages": [{"role": "user", "content": "What is the weather in Oslo?"}],
+    "tools": [{"type": "function", "function": {
+      "name": "get_weather",
+      "description": "Current weather of a city",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }}],
+    "tool_choice": "auto",
+    "max_tokens": 512,
+    "temperature": 0
+  }'
+```
+
+Prompts are written in one of the two official RWKV-7 G1 formats, chosen with `--tool-format`, the YAML key `tool_format` or a request's `"tool_format"`:
+
+| | A call | Its result |
+|---|---|---|
+| `json` (default) | JSON in a `` ```json `` fence | a user message `Function output:` |
+| `tags` | JSON in `<tool_call>` tags | a user message with `<tool_response>` tags |
+
+- The tools are a JSON list in the system message, after the client's own. An empty line ends a turn in RWKV's chat format, so requests with tools lose the empty lines of all their texts.
+- Calls are found in both formats whatever the setting is. A call is valid JSON with the name of an offered function; everything else (code, other JSON, a call that `max_tokens` cuts) is returned as text. `max_tokens` is 100 unless the request sets it, which is little for a call.
+- `"required"` and a named function begin the call for the model, after its thinking if the prompt opens a think block.
+- For vision readers a result is a user message: its images are read as usual, and one without images re-reads the last ones with its text, as any follow-up does (`"reread_followup": "off"` avoids that).
+- HTTP 400: malformed tools, an unknown `tool_choice`, a `tool` message that answers no earlier call, tools together with a JSON `response_format`.
+
 ### Complete vision checkpoints
 
 Install the version of `rwkvtune[vision]` that supports `rwkv7_vision` checkpoints and install `rwkvserve[vision]`. Point the standard loader at the directory containing `config.json`, the RWKV weights and tokenizer, the vision tower and processor, and the projector and LoRA weights.
@@ -317,6 +352,11 @@ Reasoning:
   --enable-reasoning          Enable reasoning content extraction
   --reasoning-parser NAME     Parser name (default: deepseek_r1)
 
+Tool calls:
+  --tool-format {json,tags}   How calls and their results are written in the prompt: a ```json fence and "Function
+                              output:" (json, the default), or <tool_call> and <tool_response> tags (tags); a
+                              request's "tool_format" overrides it. YAML: tool_format
+
 Vision reader (rwkv7_vision_reader):
   --reader-reread-followup {off,last,all,N}
                               A later question without images re-reads the conversation's images with it
@@ -382,6 +422,7 @@ rwkvserve/
 │   ├── api_server.py        # FastAPI application
 │   ├── async_serving_chat.py      # Chat completions handler
 │   ├── async_serving_completion.py # Text completions handler
+│   ├── tools.py            # Tool calls: requests to prompt text, replies to calls
 │   ├── model_manager.py    # Multi-model management & routing
 │   └── protocol.py         # Request / response protocol
 ├── entrypoints/       # Entrypoints

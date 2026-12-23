@@ -114,7 +114,7 @@ class RequestLogger:
                     data = json.loads(chunk[6:])
                     if "choices" in data and len(data["choices"]) > 0:
                         delta = data["choices"][0].get("delta", {})
-                        if "content" in delta:
+                        if delta.get("content"):   # null in a chunk of reasoning or of function calls
                             content_parts.append(delta["content"])
                 except json.JSONDecodeError:
                     pass
@@ -500,7 +500,10 @@ def create_app(
                     content=error.model_dump(),
                 )
 
-            if (any(isinstance(message.content, list) for message in request.messages)
+            # The result of a tool may be a list of text parts for any model.
+            if (any(isinstance(message.content, list)
+                    and not (message.role == "tool" and all(part.type == "text" for part in message.content))
+                    for message in request.messages)
                     and not getattr(chat_service, "supports_images", False)):
                 error = ErrorResponse(message="Select a vision model for image content",
                                       type="invalid_request_error")

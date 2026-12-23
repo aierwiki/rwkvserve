@@ -11,6 +11,7 @@ from rwkvserve.api.protocol import (
     ChatCompletionResponse, ChatCompletionResponseChoice, ChatMessage,
     ErrorResponse, TextPart, UsageInfo, VisionChoiceResponse, VisionChoiceScore,
 )
+from rwkvserve.api.tools import uses_tools
 
 
 IMAGE_TYPES = {"data:image/png;base64": "PNG", "data:image/jpeg;base64": "JPEG",
@@ -148,6 +149,8 @@ class VisionChatService:
                 or {"top_p", "top_k"}.intersection(request.model_fields_set)):
             return ErrorResponse(message="Vision chat supports one non-streaming greedy response",
                                  type="invalid_request_error")
+        if uses_tools(request):
+            return ErrorResponse(message="This vision model does not support tools", type="invalid_request_error")
         limit = request.max_tokens if request.max_tokens is not None else 100
         if not 1 <= limit <= 256:
             return ErrorResponse(message="Vision max_tokens must be within 1–256",
