@@ -50,6 +50,12 @@ key says W, so a cached state is never taken for another order's. 0 (a recipe wi
 Image numbers (a recipe with ``image_numbers``, rwkvtune's --image-numbers): the reader is told which image of the layout's
 images it reads, "[Image 2 of 3]" before the question it sees (alone where it sees none); an image on its own: nothing. Only
 the reader's question changes, the prompt does not; the image's key carries it like the question.
+Images of one view (a reader with ``changes``, rwkvtune's --image-changes): an image is compared with the up to
+``CHANGES_WITHIN`` images of its size shown before it, in its own message or an earlier one (a screenshot after an action, the
+next version of a page); when it shows the view of one of them again, the reader gets its features with what is different
+marked (``modules.ImageChanges``). Trained on images of one message. A re-reading compares as the first reading did. The
+earlier images stand before it in the prompt, so its key needs no more than their own; continuing from a cached state runs
+the tower on them once more.
 Without any image the prompt is plain text and goes through the engine exactly like the base model.
 Learned image boundary (a reader with ``boundary``, rwkvtune's --boundary): the inputs at the positions of
 "\\n<image>" and "</image>" are the reader's trained vectors instead of those tokens' embeddings, for every image
@@ -96,6 +102,7 @@ import torch
 
 READER_MODEL_TYPE = "rwkv7_vision_reader"
 STOP = "\n\n"
+CHANGES_WITHIN = 4   # images of its size shown before it that an image is compared with (a reader with ``changes``)
 # render(reread_followup=...): off, or which earlier images a follow-up question re-reads
 FOLLOWUP_MODES = {False: None, None: None, "off": None, True: "last", "last": "last", "all": "all"}
 # The follow-up re-read as a serving setting (ModelConfig.reader_reread_followup, serve --reader-reread-followup, a
@@ -159,11 +166,17 @@ class ImageRef:
     size: Tuple[int, int]  # (width, height) from the header
     strip: int = 0         # columns per strip of a re-read's second reading (0: row by row)
     place: str = ""        # what the reader is told before the question: which of the layout's images this is
+    earlier: Tuple[str, ...] = ()   # the images (sha256) shown before it that it is compared with, latest last
 
     @property
     def told(self) -> str:
         """All the reader sees in words: the place and the question."""
         return f"{self.place} {self.question}".rstrip() if self.place else self.question
+
+    @property
+    def reading(self) -> Tuple:
+        """What its reading depends on: readings of a batch that agree in it are done once."""
+        return self.sha, self.question, self.blind, self.strip, self.place, self.earlier
 
 
 @dataclass
@@ -339,6 +352,9 @@ class ReaderRunner:
         vr, tok = self.vr, self.vr.tok
         strip = vr.recipe.reread_strip if reread_strip is None else strip_setting(reread_strip)
         numbers = getattr(vr.recipe, "image_numbers", False)   # an older rwkvtune does not know it
+        compares = getattr(vr.reader, "changes", None) is not None
+        compared: Dict[str, Tuple[str, ...]] = {}   # per image URL: what its latest showing is compared with
+        before: List[ImageRef] = []                 # the images of the conversation so far, one entry per showing
         P = 0 if vr.reader.prefix is None else vr.reader.prefix.shape[0]
         # learned image boundary vectors: one key per delimiter, standing for as many positions as its tokens
         learned = vr.reader.boundary is not None
@@ -397,10 +413,17 @@ class ReaderRunner:
                     # of an image-first message, this time read with it.
                     readings = [image_first] + ([False] if reread and image_first and text else [])
                     places = reader_model.image_places(len(urls)) if numbers else [""] * len(urls)
+                    earlier = [compared.get(url, ()) for url in urls]   # images read again: as when they were shown
+                    if compares and not again:
+                        for n, url in enumerate(urls):
+                            if url not in seen_urls:
+                                seen_urls[url] = self._inspect(url)
+                            compared[url] = earlier[n] = self._same_size(seen_urls[url], before)
+                            before.append(seen_urls[url])
                     for reading, blind in enumerate(readings):
                         seen = "" if blind else text
                         W = strip if reading or again else 0
-                        for url, place in zip(urls, places):
+                        for url, place, others in zip(urls, places, earlier):
                             if len(out.images) == self.max_images:
                                 raise ValueError(
                                     f"Use up to {self.max_images} images per conversation: this server reads at most "
@@ -411,7 +434,7 @@ class ReaderRunner:
                             ref = seen_urls[url]
                             keys += opener
                             out.image_at[len(keys)] = len(out.images)
-                            ref = ImageRef(url, ref.sha, seen, blind, ref.size, W, place)
+                            ref = ImageRef(url, ref.sha, seen, blind, ref.size, W, place, others)
                             out.images.append(ref)
                             keys.append(("image", ref.sha, ref.told, W) if W else ("image", ref.sha, ref.told))
                             out.last_image_end = len(keys)
@@ -425,6 +448,11 @@ class ReaderRunner:
         out.positions = sum(map(_key_positions, keys))
         out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
         return out
+
+    def _same_size(self, ref: ImageRef, before: List[ImageRef]) -> Tuple[str, ...]:
+        """The last ``CHANGES_WITHIN`` of the images shown before ``ref`` that have its feature grid, latest last."""
+        grid = lambda r: self.vr.tower.grid_size(SimpleNamespace(width=r.size[0], height=r.size[1]))   # noqa: E731
+        return tuple(b.sha for b in before if grid(b) == grid(ref))[-CHANGES_WITHIN:]
 
     @staticmethod
     def _own_readings(parts, reread: bool) -> int:
@@ -491,11 +519,13 @@ class ReaderRunner:
     def load_images(self, rendered: Rendered, start: int = 0) -> Dict[str, Any]:
         """Decode (and preprocess) the images a prefill from ``start`` reads, keyed by sha256 (run it in a worker
         thread: it is CPU work that can overlap the GPU)."""
-        out = {}
-        for ref in self._span_refs(rendered, start):
-            if ref.sha not in out:
-                out[ref.sha] = self._load(ref.url)
-        return out
+        return {sha: self._load(url) for sha, url in self._needed(rendered, start).items()}
+
+    def _needed(self, rendered: Rendered, start: int) -> Dict[str, str]:
+        """{sha256: URL} of the images a prefill from ``start`` takes through the tower: those it reads and the earlier ones
+        they are compared with."""
+        urls = {ref.sha: ref.url for ref in rendered.images}
+        return {sha: urls[sha] for ref in self._span_refs(rendered, start) for sha in (ref.sha, *ref.earlier)}
 
     def prefill(self, rendered: Rendered, start: int = 0, state=None):
         """RWKV state after keys[:last_image_end], continuing from ``state`` (the state after keys[:start];
@@ -566,27 +596,29 @@ class ReaderRunner:
         with self._lock:
             # tower: every distinct image of the batch in one call
             pixels = {}
-            for job, refs in zip(jobs, spans):
-                for ref in refs:
-                    if ref.sha not in pixels:
-                        given = (job.pixels or {}).get(ref.sha)
-                        pixels[ref.sha] = given if given is not None else self._load(ref.url)
+            for job in jobs:
+                for sha, url in self._needed(job.rendered, job.start).items():
+                    if sha not in pixels:
+                        given = (job.pixels or {}).get(sha)
+                        pixels[sha] = given if given is not None else self._load(url)
             grids = self._tower(pixels)
-            # reader: every distinct (image, question seen, blind, strip width, place) once
+            # reader: every distinct reading (``ImageRef.reading``) once
             index = {}
             for refs in spans:
                 for ref in refs:
-                    index.setdefault((ref.sha, ref.question, ref.blind, ref.strip, ref.place), len(index))
-            keys = list(index)
-            Ks = [vr.inference_k(grids[sha].shape[0] * grids[sha].shape[1]) for sha, *_ in keys]
-            more = {"strips": [W for *_, W, _ in keys], "places": [place for *_, place in keys]}
-            reads = self._read([grids[sha] for sha, *_ in keys], [q for _, q, *_ in keys],
-                               [b for _, _, b, *_ in keys], Ks, **{k: v for k, v in more.items() if any(v)})
+                    index.setdefault(ref.reading, len(index))
+            # none: a span without an image (the closing boundary vectors after a state that has it)
+            shas, questions, blinds, strips, places, earlier = zip(*index) if index else ((),) * 6
+            Ks = [vr.inference_k(grids[sha].shape[0] * grids[sha].shape[1]) for sha in shas]
+            more = {"strips": strips, "places": places}
+            views = [vr.reader.changes(grids[sha], [grids[e] for e in es]) if es else grids[sha]
+                     for sha, es in zip(shas, earlier)]
+            reads = self._read(views, questions, blinds, Ks, **{k: v for k, v in more.items() if any(v)})
             # final RWKV pass of every request, batched over common-length segments
             items = []
             for job, refs in zip(jobs, spans):
                 stop = job.stop
-                got = [reads[index[(ref.sha, ref.question, ref.blind, ref.strip, ref.place)]] for ref in refs]
+                got = [reads[index[ref.reading]] for ref in refs]
                 embeds = [e for e, _ in got]
                 vecs = [[v[li] for _, v in got] for li in range(len(vr.reader.state_layers))]
                 for ref, e in zip(refs, embeds):
