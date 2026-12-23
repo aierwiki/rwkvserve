@@ -207,7 +207,7 @@ List forward(const Tensor& x, const Tensor& v_first, const List& state, const Li
         Tensor q[6] = {heads(w, -20.0), heads(r, 0), heads(k, 0), heads(v, 0), heads(z, 0), heads(a, 0)};
         y = at::empty_like(q[0]);
         wkv_from_zero(q[0], q[1], q[2], q[3], q[4], q[5], y);
-        y = y.view({B, T + pad, C}).narrow(1, 0, T).reshape({BT, C});
+        y = y.view({B, T + pad, C}).narrow(1, 0, T).contiguous().view({BT, C});   // reshape would leave the gaps when T = 1, and the norm takes none
     }
     w = a = z = none;
     y = std::get<0>(at::native_group_norm(y, p[LNX_W], p[LNX_B], BT, C, 1, C / HEAD, eps[1]));

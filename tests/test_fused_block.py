@@ -109,7 +109,7 @@ def test_same_bits_with_a_state(big, inplace):
 
 @gpu
 def test_same_bits_from_zero(big):
-    for B, T in ((1, 1), (1, 16), (2, 23), (5, 160), (1, 1000)):
+    for B, T in ((1, 1), (3, 1), (1, 16), (2, 23), (5, 160), (1, 1000)):
         x = embeddings(big, B, T)
         same(passes(big, x, True), passes(big, x, False))
 

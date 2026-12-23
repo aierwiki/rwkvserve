@@ -371,8 +371,8 @@ __global__ void backward_kernel(const int T, const int H, In w_, In q_, In k_, I
 template <int ROWS, int SEG>
 void launch_forward(int B, int T, int H, bf*w, bf*q, bf*k, bf*v, bf*a, bf*b, bf*y, float*s, float*sa, cudaStream_t stream) {
     const dim3 heads(H, B), threads(C * SEG / ROWS);
-    if (s) forward_kernel<ROWS, SEG, true><<<heads, threads, 0, stream>>>(T,H,w,q,k,v,a,b,y,s,sa);
-    else forward_kernel<ROWS, SEG, false><<<heads, threads, 0, stream>>>(T,H,w,q,k,v,a,b,y,s,sa);
+    if (s) { forward_kernel<ROWS, SEG, true><<<heads, threads, 0, stream>>>(T,H,w,q,k,v,a,b,y,s,sa); }
+    else { forward_kernel<ROWS, SEG, false><<<heads, threads, 0, stream>>>(T,H,w,q,k,v,a,b,y,s,sa); }
 }
 
 int multiprocessors() {   // of the current device

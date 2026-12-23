@@ -354,8 +354,8 @@ bool wide(int64_t n, std::initializer_list<Tensor> one, const List& more = {}) {
         if (groups_ > 0) {                                                                                               \
             const unsigned int blocks_ = static_cast<unsigned int>((groups_ + THREADS - 1) / THREADS);                   \
             cudaStream_t stream_ = at::cuda::getCurrentCUDAStream();                                                     \
-            if (is_wide) kernel<8><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__);                                       \
-            else kernel<1><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__);                                               \
+            if (is_wide) { kernel<8><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__); }                                   \
+            else { kernel<1><<<blocks_, THREADS, 0, stream_>>>(__VA_ARGS__); }                                           \
             C10_CUDA_KERNEL_LAUNCH_CHECK();                                                                              \
         }                                                                                                                \
     } while (0)
@@ -364,9 +364,9 @@ bool wide(int64_t n, std::initializer_list<Tensor> one, const List& more = {}) {
     do {                                                                                                                 \
         const dim3 grid_(((H) + HEADS - 1) / HEADS, static_cast<unsigned int>(((BT) + ROWS - 1) / ROWS));                \
         cudaStream_t stream_ = at::cuda::getCurrentCUDAStream();                                                         \
-        if ((order) == 0) kernel<0><<<grid_, THREADS, 0, stream_>>>(__VA_ARGS__);                                        \
-        else if ((order) == 1) kernel<1><<<grid_, THREADS, 0, stream_>>>(__VA_ARGS__);                                   \
-        else kernel<2><<<grid_, THREADS, 0, stream_>>>(__VA_ARGS__);                                                     \
+        if ((order) == 0) { kernel<0><<<grid_, THREADS, 0, stream_>>>(__VA_ARGS__); }                                    \
+        else if ((order) == 1) { kernel<1><<<grid_, THREADS, 0, stream_>>>(__VA_ARGS__); }                               \
+        else { kernel<2><<<grid_, THREADS, 0, stream_>>>(__VA_ARGS__); }                                                 \
         C10_CUDA_KERNEL_LAUNCH_CHECK();                                                                                  \
     } while (0)
 
