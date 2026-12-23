@@ -8,7 +8,7 @@ piece. Requests without any of this never come here (``uses_tools``).
 
 Formats (``tool_format``: ModelConfig / YAML, ``rwkvserve --tool-format``, or a request's own field):
 
-"json", the default (github.com/BlinkDL/RWKV-LM, RWKV-v7/RWKV7-G1x-templates.txt)::
+"json" (github.com/BlinkDL/RWKV-LM, RWKV-v7/RWKV7-G1x-templates.txt)::
 
     System: Tools:
     [
@@ -25,7 +25,8 @@ Formats (``tool_format``: ModelConfig / YAML, ``rwkvserve --tool-format``, or a 
     User: Function output:
     docs/README.md
 
-"tags" (huggingface.co/BlinkDL/rwkv7-g1, "closer to training data"; no system message is given there: the same one)::
+"tags", the default (huggingface.co/BlinkDL/rwkv7-g1, "closer to training data"; no system message is given there: the
+same one)::
 
     Assistant: <tool_call>
     {"name":"find","arguments":{"pattern":"README*"}}
@@ -34,6 +35,10 @@ Formats (``tool_format``: ModelConfig / YAML, ``rwkvserve --tool-format``, or a 
     User: <tool_response>
     docs/README.md
     </tool_response>
+
+RWKV-7 G1m 1.5B, 120 small requests, greedy (2026-12-24): a reply that has to be a call is right as often in both. When
+the model decides, it called the right function with the right arguments in 67 % of the cases that need one and left the
+functions alone in 75 % of the others with "tags"; with "json" it hardly ever wrote a call in the fence (1 of 24).
 
 A client's own system message comes first, the tools follow in the same turn. An empty line ends a turn, so every text
 of such a request loses its empty lines (``clean_text``). Several calls are one block after the other; the results of
@@ -93,7 +98,7 @@ class ToolPrompt:
 
 
 def prepare_tools(messages: Sequence[ChatMessage], tools: Any = None, tool_choice: Any = None,
-                  tool_format: str = "json") -> ToolPrompt:
+                  tool_format: str = "tags") -> ToolPrompt:
     """The messages, tools and tool_choice of a request in ``tool_format`` (module docstring). ValueError (HTTP 400) for
     malformed tools, an unknown tool_choice, or a tool message that answers no earlier call."""
     if tools and not isinstance(tools, list):

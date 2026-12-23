@@ -91,7 +91,7 @@ class AsyncChatCompletionService(ServingEngine):
         *args,
         state_cache: Optional["StateCache"] = None,
         reasoning_parser: Optional["ReasoningParser"] = None,
-        tool_format: str = "json",
+        tool_format: str = "tags",
         **kwargs,
     ):
         """tool_format: how function calls are written in the prompt (rwkvserve.api.tools); a request's own

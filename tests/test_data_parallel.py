@@ -257,10 +257,10 @@ def test_requests_with_tools_equal_the_in_process_service(text_ref, text_dp, alo
     called = PROMPTS[1] + [{"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f"}}]},
                            {"role": "tool", "tool_call_id": "1", "content": [text_part("4")]}]
     cases = [(PROMPTS[1], {}), (PROMPTS[1], {"tool_choice": "required"}), (called, {}),
-             (called, {"tool_format": "tags"})]
+             (called, {"tool_format": "json"})]
     want = [answer(chat(aloop, text_ref, m, tools=tools, **kw)) for m, kw in cases]
     assert [answer(chat(aloop, text_dp, m, tools=tools, **kw)) for m, kw in cases] == want
-    assert len({w[1]["prompt_tokens"] for w in want}) == 4 and want[1][0][0][0].startswith("```json")
+    assert len({w[1]["prompt_tokens"] for w in want}) == 4 and want[1][0][0][0].startswith("<tool_call>")
     bad = chat(aloop, text_dp, PROMPTS[1], tools=tools, tool_choice="any")
     assert isinstance(bad, ErrorResponse) and "tool_choice" in bad.message
 
@@ -930,7 +930,7 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
     assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "last"}] * 2
 
     config = reader_config(reader_dir, GPUS)
-    config.reader_reread, config.reader_reread_followup, config.tool_format = False, "off", "tags"
+    config.reader_reread, config.reader_reread_followup, config.tool_format = False, "off", "json"
     dp = load(config, "dp_helpers:reader_worker")
     try:
         run(aloop, dp.chat_service.ensure_started())
@@ -954,6 +954,6 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
         assert isinstance(response, ErrorResponse) and "reread_followup" in response.message
         response = run(aloop, dp.chat_service.create_chat_completion(ChatCompletionRequest(**reader_body(
             conv, max_tokens=4, tool_choice="required", tools=[{"type": "function", "function": {"name": "f"}}]))))
-        assert response.choices[0].message.content.startswith("<tool_call>")   # no call: its beginning and text
+        assert response.choices[0].message.content.startswith("```json")   # no call: its beginning and text
     finally:
         run(aloop, dp.data_parallel_engine.shutdown())

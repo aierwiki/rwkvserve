@@ -395,7 +395,7 @@ class DataParallelEngine:
         pp_size: int = 1,
         pp_layers: Optional[List[int]] = None,
         worker_threads: Optional[int] = None,
-        tool_format: str = "json",
+        tool_format: str = "tags",
         reader_reread: bool = True,
         reader_reread_followup: Union[str, int] = "last",
         reader_max_images: int = 64,

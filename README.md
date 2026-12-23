@@ -245,8 +245,10 @@ Prompts are written in one of the two official RWKV-7 G1 formats, chosen with `-
 
 | | A call | Its result |
 |---|---|---|
-| `json` (default) | JSON in a `` ```json `` fence | a user message `Function output:` |
-| `tags` | JSON in `<tool_call>` tags | a user message with `<tool_response>` tags |
+| `tags` (default) | JSON in `<tool_call>` tags | a user message with `<tool_response>` tags |
+| `json` | JSON in a `` ```json `` fence | a user message `Function output:` |
+
+With `tags`, RWKV-7 G1m 1.5B decides by itself whether a function is needed: over 120 small requests it made the right call in 67% of the cases that need one and answered in words in 75% of the others. With `json` it hardly ever calls unless `tool_choice` makes it (1 of 24); for such calls both formats are right equally often.
 
 - The tools are a JSON list in the system message, after the client's own. An empty line ends a turn in RWKV's chat format, so requests with tools lose the empty lines of all their texts.
 - Calls are found in both formats whatever the setting is. A call is valid JSON with the name of an offered function; everything else (code, other JSON, a call that `max_tokens` cuts) is returned as text. `max_tokens` is 100 unless the request sets it, which is little for a call.
@@ -353,8 +355,8 @@ Reasoning:
   --reasoning-parser NAME     Parser name (default: deepseek_r1)
 
 Tool calls:
-  --tool-format {json,tags}   How calls and their results are written in the prompt: a ```json fence and "Function
-                              output:" (json, the default), or <tool_call> and <tool_response> tags (tags); a
+  --tool-format {json,tags}   How calls and their results are written in the prompt: <tool_call> and <tool_response>
+                              tags (tags, the default), or a ```json fence and "Function output:" (json); a
                               request's "tool_format" overrides it. YAML: tool_format
 
 Vision reader (rwkv7_vision_reader):

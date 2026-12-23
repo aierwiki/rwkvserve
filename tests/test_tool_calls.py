@@ -314,6 +314,8 @@ def client(rand, tmp_path_factory):  # noqa: F811
     app = create_app(models=[ModelConfig(name="tiny", path=str(path), device="cpu", dtype="fp32", max_batch_size=4)],
                      reader_runners={"reader": ReaderRunner(rand)}, cache_config=CACHE)
     with TestClient(app) as client:
+        for name in ("tiny", "reader"):   # the replies of these tests are written in the fence; the default is "tags"
+            service(name).tool_format = "json"
         yield client
 
 
@@ -458,7 +460,7 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
     runner = service("reader").runner
     look = [{"role": "user", "content": [text_part("Weather\n\nhere?"), image_part(IMG_A)]}]
     fence = TOK.encode("```json")
-    turn = prepare_tools([ChatMessage(**m) for m in look], [WEATHER], "required").messages
+    turn = prepare_tools([ChatMessage(**m) for m in look], [WEATHER], "required", "json").messages
     keys = runner.render(turn, False, True, "last").keys + fence
     seen = writes("reader", f"\n{OSLO}\n```", f"\n{OSLO}\n```")
     got, body = collect(client, "reader", look, tools=[WEATHER], tool_choice="required")
@@ -477,7 +479,7 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
     monkeypatch.setattr(service("reader").state_cache, "lookup", lambda k: hits.append(lookup(k)) or hits[-1])
     answer = post(client, "reader", talk, tools=[WEATHER], tool_choice=named("weather")).json()["choices"][0]
     assert (answer["message"]["content"], answer["finish_reason"]) == ("```jsonRain.", "stop")   # not a call after all
-    asked = prepare_tools([ChatMessage(**m) for m in talk], [WEATHER], "required").messages
+    asked = prepare_tools([ChatMessage(**m) for m in talk], [WEATHER], "required", "json").messages
     assert asked[-1].content[0].text == "Function output:\nRadar:" and len(asked[-1].content) == 2
     assert seen[0][2]["cache_key"] == runner.render(asked, False, True, "last").keys + fence
     assert seen[0][2]["cache_key"][:len(keys)] == keys and hits[0][0] == len(keys)
@@ -587,7 +589,7 @@ def test_the_setting(client, writes, tmp_path, monkeypatch):
         assert loaded.chat_service.tool_format == value
         config = ModelConfig(name="dp", path=str(path), device="cpu", gpu_ids=[0, 1], tool_format=value)
         assert DataParallelEngine.from_config(config, device="cpu").worker_config.tool_format == value
-    assert ModelConfig(name="m", path="p").tool_format == "json"
+    assert ModelConfig(name="m", path="p").tool_format == "tags"
     for bad in ("xml", None, True):
         with pytest.raises(ValueError, match="tool_format"):
             ModelConfig(name="m", path="p", tool_format=bad)
@@ -601,13 +603,13 @@ def test_the_setting(client, writes, tmp_path, monkeypatch):
         raise KeyboardInterrupt   # main() stops here: "Server stopped", exit code 0
     monkeypatch.setattr(serve, "create_app", fake_create_app)
     file = tmp_path / "models.yaml"
-    file.write_text(yaml.safe_dump({"models": [{"name": "a", "path": str(path), "tool_format": "tags"},
+    file.write_text(yaml.safe_dump({"models": [{"name": "a", "path": str(path), "tool_format": "json"},
                                                {"name": "b", "path": str(path)}]}))
     for argv in (["--model-config", str(file)], ["--model-config", str(file), "--tool-format", "json"],
-                 ["--model-path", str(path)], ["--model-path", str(path), "--tool-format", "tags"]):
+                 ["--model-path", str(path)], ["--model-path", str(path), "--tool-format", "json"]):
         monkeypatch.setattr(sys, "argv", ["rwkvserve", "--device", "cpu", *argv])
         assert serve.main() == 0
-    assert seen == [["tags", "json"], ["json", "json"], ["json"], ["tags"]]
+    assert seen == [["json", "tags"], ["json", "json"], ["tags"], ["json"]]
 
 
 def test_calls_come_through_the_data_parallel_service_and_the_request_log(client, writes, tmp_path, monkeypatch):

@@ -256,8 +256,10 @@ curl http://localhost:8000/v1/chat/completions \
 
 | | 调用 | 调用的结果 |
 |---|---|---|
-| `json`（默认） | `` ```json `` 代码块里的 JSON | 用户消息 `Function output:` |
-| `tags` | `<tool_call>` 标签里的 JSON | 带 `<tool_response>` 标签的用户消息 |
+| `tags`（默认） | `<tool_call>` 标签里的 JSON | 带 `<tool_response>` 标签的用户消息 |
+| `json` | `` ```json `` 代码块里的 JSON | 用户消息 `Function output:` |
+
+用 `tags` 时，RWKV-7 G1m 1.5B 能自己判断要不要调用：120 个小请求里，需要调用的有 67% 函数和参数都对，不需要的有 75% 直接用文字回答。用 `json` 时，除非 `tool_choice` 要求，它几乎不会调用（24 个里 1 个）；要求必须调用时，两种格式一样准。
 
 - 工具以 JSON 列表写在系统消息里，排在客户端自己的系统消息之后。RWKV 的对话格式用空行分隔轮次，所以带工具的请求里，所有文字中的空行都会去掉。
 - 不管设成哪种格式，两种写法的调用都能识别。能解析成 JSON、且函数名在 `tools` 里的才算调用；其余内容（代码、别的 JSON、被 `max_tokens` 截断的调用）一律按文字返回。请求不写 `max_tokens` 时默认 100，对调用来说偏小。
@@ -293,8 +295,8 @@ Reasoning 参数:
   --reasoning-parser NAME     解析器名称（默认: deepseek_r1）
 
 工具调用参数:
-  --tool-format {json,tags}   调用和结果在提示词里的写法：```json 代码块和 "Function output:"（json，默认），或
-                              <tool_call> 和 <tool_response> 标签（tags）；请求里的 "tool_format" 可覆盖。
+  --tool-format {json,tags}   调用和结果在提示词里的写法：<tool_call> 和 <tool_response> 标签（tags，默认），或
+                              ```json 代码块和 "Function output:"（json）；请求里的 "tool_format" 可覆盖。
                               YAML 键名 tool_format
 
 视觉读图器参数（rwkv7_vision_reader）:

@@ -70,10 +70,10 @@ class ModelConfig:
     # min(4, cores // workers): rwkvserve.engine.data_parallel)
     dp_worker_threads: Optional[int] = None
 
-    # Function calls (rwkvserve.api.tools): how the prompt shows calls and their results, "json" (a ```json fence) or
-    # "tags" (<tool_call>, <tool_response>); a request can override it with its "tool_format" field. Calls in replies
+    # Function calls (rwkvserve.api.tools): how the prompt shows calls and their results, "tags" (<tool_call>,
+    # <tool_response>) or "json" (a ```json fence); a request can override it with its "tool_format" field. Calls in replies
     # are found in both.
-    tool_format: str = "json"
+    tool_format: str = "tags"
 
     # Vision reader checkpoints (rwkv7_vision_reader): the chat service's re-read layouts (rwkvserve.api.reader_chat),
     # which a request can override with its "reread" / "reread_followup" fields. reader_reread: an image-first
@@ -200,7 +200,7 @@ class ModelConfig:
             pp_devices=config_dict.get("pp_devices"),
             pp_layers=config_dict.get("pp_layers"),
             dp_worker_threads=config_dict.get("dp_worker_threads"),
-            tool_format=config_dict.get("tool_format", "json"),
+            tool_format=config_dict.get("tool_format", "tags"),
             reader_reread=config_dict.get("reader_reread", True),
             reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
             reader_max_images=config_dict.get("reader_max_images", 64),
@@ -596,7 +596,7 @@ class ModelManager:
           - name: model2
             path: /path/to/model2
             device: cuda:1
-            tool_format: json              # function calls in the prompt: json / tags (default json)
+            tool_format: json              # function calls in the prompt: tags / json (default tags)
           - name: reader
             path: /path/to/reader_export
             reader_reread_followup: last   # vision readers: off / last / all / a number of images (default last)

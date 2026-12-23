@@ -359,8 +359,8 @@ Use --pp N to split each model's layers across N GPUs in one process:
         type=str,
         default=None,
         choices=["json", "tags"],
-        help="How the function calls and results of a conversation are written in the prompt: a ```json fence and "
-             "\"Function output:\" (json, the default), or <tool_call> and <tool_response> tags (tags), both official "
+        help="How the function calls and results of a conversation are written in the prompt: <tool_call> and "
+             "<tool_response> tags (tags, the default), or a ```json fence and \"Function output:\" (json), both official "
              "RWKV-7 G1 formats. Calls in replies are found in both. A request's \"tool_format\" overrides it. Also "
              "the YAML key tool_format",
     )
