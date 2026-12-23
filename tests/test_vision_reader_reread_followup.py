@@ -180,8 +180,9 @@ def test_which_images_and_every_followup(readers):
 
 def test_the_image_limit(readers):
     """16 image segments a conversation: a follow-up question re-reads the most recent images that fit, or none
-    (its turn is then text, as without the option); it never fails. A later message with images of its own still
-    counts every reading before it."""
+    (its turn is then text, as without the option); it never fails. A later message with images of its own keeps
+    their room: the follow-ups before it re-read only what is left (until 2026-12-23 it counted every reading before
+    it, and a conversation whose follow-ups had used the room failed at its next image, and at every message after)."""
     runner = ReaderRunner(readers["plain"])
     a = image_part(IMG_A)
     conv = [user(text_part("Q0"), a)]
@@ -197,11 +198,14 @@ def test_the_image_limit(readers):
              msg("assistant", "y"), msg("user", "Q2")]
     got = runner.render(three, reread_followup="last")
     assert len(got.images) == 16 and [(r.url, r.question) for r in got.images[14:]] == [(IMG_B, "Q2"), (IMG_C, "Q2")]
-    # a later message with images of its own: every reading before it counts
+    # a later message with images of its own: they keep their room, so the last follow-up before them (Q15) is text
     new = conv[:-1] + [user(text_part("New?"), image_part(IMG_B))]
-    with pytest.raises(ValueError, match="up to 16 images"):
-        runner.render(new, reread_followup="last")
+    got = runner.render(new, reread_followup="last")
+    assert [(r.url, r.question) for r in got.images] == [(IMG_A, f"Q{t}") for t in range(15)] + [(IMG_B, "New?")]
     assert len(runner.render(new).images) == 2
+    # a message whose own images are more than 16: the limit holds
+    with pytest.raises(ValueError, match="up to 16 images"):
+        runner.render([user(*[image_part(data_url(32, 32, 60 + i)) for i in range(17)], text_part("All?"))])
 
 
 def test_without_the_option_every_rendering_is_the_one_before(readers):

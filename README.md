@@ -262,7 +262,8 @@ for chunk in stream:
 ```
 
 Pictures: PNG, JPEG or WebP data URLs (`data:image/png;base64,...`), up to 8 MiB and 20 million pixels each, at most 16
-image segments a conversation. A picture is read as it is shown: one stored on its side with an EXIF orientation (a phone
+image segments a conversation (follow-up re-reads take only the room the conversation's own pictures leave, those
+sent later included). A picture is read as it is shown: one stored on its side with an EXIF orientation (a phone
 photo) is turned first; transparency is dropped (the pixels' own colour). Anything else, an `http(s)://` address
 included, is a 400 error that says what is accepted; the server does not fetch addresses. On a GPU the loader reads one
 small picture before the server takes requests, so the CUDA kernels built on first use (minutes on a machine that has not

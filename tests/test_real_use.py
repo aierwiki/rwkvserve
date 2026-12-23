@@ -113,3 +113,46 @@ def test_the_loader_warms_a_reader_up_before_requests(models, weights, tmp_path,
         from rwkvserve.api import api_server
         runner = api_server.model_manager.get_loaded_model("reader").chat_service.runner
     assert seen == [runner] and "Vision reader warmed up" in capsys.readouterr().out
+
+
+def long_conversation(turns, every=4):
+    """An agent's conversation: a new picture with a question every ``every`` user messages, text questions between
+    (assistant replies in between); the messages up to each user turn."""
+    conv, out = [], []
+    for turn in range(1, turns + 1):
+        if turn % every == 1:
+            conv.append({"role": "user", "content": [{"type": "text", "text": "What is the total?"},
+                                                     {"type": "image_url", "image_url": {"url": s_data_url(turn)}}]})
+        else:
+            conv.append({"role": "user", "content": f"And step {turn}?"})
+        out.append([ChatMessage(**m) for m in conv])
+        conv.append({"role": "assistant", "content": "OK."})
+    return out
+
+
+def s_data_url(seed):
+    from test_vision_reader_serving import data_url
+    return data_url(64, 48, seed)
+
+
+def test_follow_up_rereads_leave_room_for_pictures_sent_later(rand):
+    """With the default follow-up re-read every text question re-read the last picture, and those readings took the
+    room of pictures sent later: a screenshot every fourth message failed at the 17th ("Use up to 16 images per
+    conversation"), and so did every message after it (2026-12-23)."""
+    runner = ReaderRunner(rand)
+    renders = [runner.render(m, reread_followup="last") for m in long_conversation(24)]
+    for turn, r in enumerate(renders, 1):
+        own = [m for m in long_conversation(24)[turn - 1] if m.role == "user" and not isinstance(m.content, str)]
+        assert len(r.images) <= runner.max_images
+        assert {ref.url for ref in r.images} >= {part.image_url.url for m in own for part in m.content if part.type == "image_url"}
+    for k in range(15):   # while everything fits, each rendering starts with the one before: the cached prefix holds
+        assert renders[k + 1].keys[:len(renders[k].keys)] == renders[k].keys
+    assert len(renders[15].images) == 16 and len(renders[16].images) == 16   # the 17th picture fits
+
+
+def test_the_pictures_a_conversation_sends_itself_are_still_limited(rand):
+    runner = ReaderRunner(rand)
+    content = [{"type": "text", "text": "Compare them."}] + [
+        {"type": "image_url", "image_url": {"url": s_data_url(i)}} for i in range(runner.max_images + 1)]
+    with pytest.raises(ValueError, match="Use up to 16 images per conversation"):
+        runner.render([ChatMessage(role="user", content=content)])

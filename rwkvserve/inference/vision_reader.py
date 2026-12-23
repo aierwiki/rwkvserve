@@ -308,11 +308,15 @@ class ReaderRunner:
         that brings those images after its text (the module docstring's follow-up re-read): the images of the most
         recent user message that had images ("last"), or every distinct earlier image in order of first appearance
         ("all"). Every such message of the conversation is laid out this way, so the rendering of a conversation
-        starts with that of its earlier turns (the State Cache prefix). Its readings count toward ``max_images``:
-        when they do not all fit, the most recent images that fit are re-read, and when none fits the message is text,
-        as without the option (a follow-up question itself never fails because of the limit; a later message with
-        new images reaches it sooner). The images are not inspected again (one header read per URL and rendering);
-        the prefill runs the tower once per distinct image.
+        starts with that of its earlier turns (the State Cache prefix). Its readings count toward ``max_images``,
+        after the images the user messages of the whole conversation bring themselves, those that come later
+        included: when they do not all fit in what those leave, the most recent images that fit are re-read, and when
+        none fits the message is text, as without the option. So a follow-up question never fails because of the
+        limit, and the re-reads never take the room of an image the user sends later (until 2026-12-23 they did: a
+        conversation with a screenshot every fourth message failed at the 17th, "Use up to 16 images per
+        conversation", and every message after it). A conversation whose new image displaces the re-reads of earlier
+        turns renders those turns anew, so its cached prefix ends before them. The images are not inspected again
+        (one header read per URL and rendering); the prefill runs the tower once per distinct image.
         reread_strip: columns per vertical strip of the readings these two layouts add (the module docstring's strip
         order; 0: row by row). None: the recipe's, what the reader was trained with. No other reading changes."""
         from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
@@ -337,6 +341,12 @@ class ReaderRunner:
         keys = out.keys
         seen_urls: Dict[str, ImageRef] = {}
         shown: List[List[str]] = []   # the image URLs of every user message so far that had images (reread_followup)
+        # later[i]: the readings the user messages after turn i bring themselves (their images, and with reread an
+        # image-first message's second reading): the follow-up re-reads before them leave them their room
+        later = [0] * (len(turns) + 1)
+        for i in range(len(turns) - 1, -1, -1):
+            role, parts = turns[i]
+            later[i] = later[i + 1] + (self._own_readings(parts, reread) if role == "user" else 0)
         for i, (role, parts) in enumerate(turns):
             texts = [t for kind, t in parts if kind == "text" and t.strip()]
             urls = [t for kind, t in parts if kind == "image"]
@@ -347,7 +357,7 @@ class ReaderRunner:
             elif role == "user" and followup and text and shown:
                 # A follow-up question: the earlier images come with it, after its text (the parts only say where
                 # the text is: first, so the question-first layout below).
-                urls = self._followup_urls(shown, followup, len(out.images))
+                urls = self._followup_urls(shown, followup, len(out.images) + later[i + 1])
                 again = True
             if role == "system":
                 if i != 0:
@@ -400,10 +410,24 @@ class ReaderRunner:
         out.positions += sum(sum(self.image_positions(ref.size)) for ref in out.images)
         return out
 
+    @staticmethod
+    def _own_readings(parts, reread: bool) -> int:
+        """Readings a user message's own images take (``render``): each image once, twice when ``reread`` reads an
+        image-first message's images again after its text."""
+        from rwkvtune.vision.reader.model import clean_question
+
+        urls = [t for kind, t in parts if kind == "image"]
+        if not urls:
+            return 0
+        text = clean_question("\n".join(t for kind, t in parts if kind == "text" and t.strip()))
+        image_first = next(kind for kind, t in parts if kind == "image" or t.strip()) == "image"
+        return len(urls) * (2 if reread and image_first and text else 1)
+
     def _followup_urls(self, shown: List[List[str]], mode: str, used: int) -> List[str]:
         """The images a follow-up question re-reads (``render``'s reread_followup): those of the last message that
         had images ("last") or every distinct one so far ("all"), the most recent ones that fit in ``max_images``
-        after the ``used`` readings of the conversation before it (none: [])."""
+        after ``used`` readings (the conversation's before it, and those the user messages after it bring; none:
+        [])."""
         urls = shown[-1] if mode == "last" else list(dict.fromkeys(u for message in shown for u in message))
         room = self.max_images - used
         return urls[max(0, len(urls) - room):] if room > 0 else []
