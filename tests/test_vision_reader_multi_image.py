@@ -103,8 +103,16 @@ def stream(keys, embeds):
     return out
 
 
+@pytest.fixture(params=[False, True], ids=["", "image numbers"])
+def numbers(request, pair):
+    """The recipe's image_numbers, on both sides (they share the recipe)."""
+    pair[1].recipe.image_numbers = request.param
+    yield request.param
+    pair[1].recipe.image_numbers = False
+
+
 @pytest.mark.parametrize("case", list(CASES))
-def test_server_rendering_is_the_training_sequence(pair, case):
+def test_server_rendering_is_the_training_sequence(pair, case, numbers):
     runner, train = pair
     content, fmt = CASES[case]
     rendered = runner.render([ChatMessage(role="user", content=content)])
@@ -112,6 +120,7 @@ def test_server_rendering_is_the_training_sequence(pair, case):
     n = len(sample["images"])
     assert len(rendered.images) == n and all(ref.blind == (fmt == "image_first") for ref in rendered.images)
     assert all(ref.question == ("" if fmt == "image_first" else sample["question"]) for ref in rendered.images)
+    assert [ref.place for ref in rendered.images] == [f"[Image {i} of {n}]" if numbers else "" for i in range(1, n + 1)]
 
     state_s, seen = serving_prefill(runner, rendered)
     x_s, mask_s, inject_s, spans_s, _ = seen["out"]
@@ -222,3 +231,33 @@ def test_one_prefill_group_of_several_multi_image_requests(pair):
     assert max_diff(grouped[0], grouped[4]) > 1e-3    # image order matters
     again = runner.prefill_group(jobs)                # the same group again: the same states, bit for bit
     assert all(max_diff(a, b) == 0 for a, b in zip(again, grouped))
+
+
+def test_image_numbers(pair):
+    """What the reader is told which image it is: part of its key, and only in a layout of several images."""
+    runner, train = pair
+    both = [ChatMessage(role="user", content=[text_part(Q2), image_part(A), image_part(B), image_part(A)])]
+    talk = [ChatMessage(role="user", content=[image_part(A), text_part(Q2)]), ChatMessage(role="assistant", content="1"),
+            ChatMessage(role="user", content=[image_part(B)]), ChatMessage(role="assistant", content="2"),
+            ChatMessage(role="user", content="And the first?")]
+    told = lambda r: [key[2] for key in r.keys if isinstance(key, tuple) and key[0] == "image"]
+    off = runner.render(both), runner.render(talk, reread=True, reread_followup="all")
+    train.recipe.image_numbers = True
+    try:
+        on = runner.render(both), runner.render(talk, reread=True, reread_followup="all")
+        assert told(off[0]) == [Q2] * 3 and told(on[0]) == [f"[Image {i} of 3] {Q2}" for i in (1, 2, 3)]
+        # each message's own images are one: only the layout that reads both again has numbers, those of the conversation
+        assert told(off[1]) == ["", Q2, "", "And the first?", "And the first?"]
+        assert told(on[1]) == ["", Q2, "", "[Image 1 of 2] And the first?", "[Image 2 of 2] And the first?"]
+        text = lambda r: [key if isinstance(key, int) else key[0] for key in r.keys]
+        assert [text(r) for r in on] == [text(r) for r in off] and [r.positions for r in on] == [r.positions for r in off]
+        # the image that is there twice is read once for each place, and not as without numbers
+        state_on, seen_on = serving_prefill(runner, on[0])
+        first, _, third = seen_on["embeds"]
+        assert first.shape == third.shape and max_diff([{"x": first}], [{"x": third}]) > 1e-4
+        blind = [ChatMessage(role="user", content=[image_part(A), image_part(B), text_part(Q2)])]
+        assert told(runner.render(blind)) == ["[Image 1 of 2]", "[Image 2 of 2]"]
+    finally:
+        train.recipe.image_numbers = False
+    state_off, seen_off = serving_prefill(runner, off[0])
+    assert torch.equal(seen_off["embeds"][0], seen_off["embeds"][2]) and max_diff(state_on, state_off) > 1e-4
