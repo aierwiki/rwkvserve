@@ -492,16 +492,20 @@ class RWKVTokenizer(TRIE_TOKENIZER):
         **kwargs
     ) -> "RWKVTokenizer":
         """
-        Load tokenizer from a pretrained model directory.
+        Load tokenizer from a pretrained model directory, or for a bare weight file (an official RWKV-7 ``.pth``).
 
         Args:
-            pretrained_model_name_or_path: Model directory path.
+            pretrained_model_name_or_path: Model directory path, or the path of a weight file: then the tokenizer files
+                beside it, and without a vocabulary there the RWKV World vocabulary that comes with this package.
             **kwargs: Extra arguments.
 
         Returns:
             RWKVTokenizer instance.
         """
-        if not os.path.isdir(pretrained_model_name_or_path):
+        weight_file = os.path.isfile(pretrained_model_name_or_path)
+        if weight_file:
+            pretrained_model_name_or_path = os.path.dirname(os.path.abspath(pretrained_model_name_or_path))
+        elif not os.path.isdir(pretrained_model_name_or_path):
             raise ValueError(f"Directory not found: {pretrained_model_name_or_path}")
 
         tokenizer_config_file = os.path.join(pretrained_model_name_or_path, "tokenizer_config.json")
@@ -517,6 +521,8 @@ class RWKVTokenizer(TRIE_TOKENIZER):
                 vocab_file = candidate
                 break
 
+        if vocab_file is None and weight_file:
+            vocab_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "rwkv_vocab_v20230424.txt")
         if vocab_file is None:
             raise FileNotFoundError(
                 "Vocabulary file not found. Ensure the model directory contains vocab.txt or rwkv_vocab_v20230424.txt"
@@ -678,10 +684,10 @@ class AutoTokenizer:
         **kwargs
     ) -> RWKVTokenizer:
         """
-        Auto-load tokenizer from a pretrained model directory.
+        Auto-load tokenizer from a pretrained model directory, or for a bare weight file (see RWKVTokenizer).
 
         Args:
-            pretrained_model_name_or_path: Model directory path or model name.
+            pretrained_model_name_or_path: Model directory path or weight file.
             **kwargs: Extra arguments passed to the tokenizer.
 
         Returns:
