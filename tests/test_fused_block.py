@@ -125,6 +125,38 @@ def test_other_sizes():
             same(passes(m, x, True, **args), passes(m, x, False, **args))
 
 
+def added_up(v, order):
+    """Sums of [n, 64] in single precision, added in the order of ``leaf`` (block_cuda.cu)."""
+    leaf = (lambda i: int(format(i, '06b')[::-1], 2), lambda i: ((i & 31) << 1) | (i >> 5), lambda i: i)[order]
+    v = v[:, sorted(range(64), key=leaf)]
+    while v.shape[1] > 1:
+        v = v[:, ::2] + v[:, 1::2]
+    return v[:, 0]
+
+
+def test_the_rows_that_find_the_reduction_order_tell_the_orders_apart():
+    """2026-12-24: random numbers did not, and a wrong order went unnoticed on an AMD card."""
+    sums, norms = fb.telling_rows()
+    assert all(x.shape == (2048, 64) and torch.equal(x, x.to(BF).float()) for x in (sums, norms))
+    for rows, f in ((sums, added_up), (norms, lambda v, order: added_up(v * v, order).sqrt())):
+        got = [f(rows, order).to(BF) for order in range(3)]
+        assert all((got[a] != got[b]).sum() > 100 for a, b in ((0, 1), (0, 2), (1, 2)))
+
+
+@gpu
+def test_the_reduction_order_is_the_one_of_pytorch():
+    """With the order found, sums and norms are PyTorch's in a million heads: a wrong one gives some other last bits there."""
+    device = torch.device('cuda', torch.cuda.current_device())
+    order = fb.reduction_order(device)
+    assert order is not None
+    for seed, wide in ((1, True), (2, False)):
+        rng = torch.Generator('cuda').manual_seed(seed)
+        x = torch.randn(65536, 8, 64, generator=rng, device='cuda')
+        x = (x * torch.exp2(torch.randint(-6, 7, x.shape, generator=rng, device='cuda').float()) if wide else x).to(BF)
+        got = fb._ops().head_sum(x.flatten(1), order)
+        assert torch.equal(got[0], torch.sum(x, -1)) and torch.equal(got[1], torch.norm(x, 2.0, -1))
+
+
 @gpu
 @pytest.mark.parametrize('dtype', (BF, torch.float32))
 def test_same_bits_with_adapters(big, dtype):

@@ -49,18 +49,33 @@ def _wkv_ready(stateful) -> bool:
     return _wkv[stateful]
 
 
+def telling_rows(n=2048, seed=0):
+    """(rows whose sums, rows whose norms) tell in which order their N = 64 numbers were added up: [n, 64] each, numbers that bf16 has.
+    Ones among two numbers so large that a one added to either is lost, and among four whose squares' root lies exactly between two bf16
+    numbers: what is left of the ones depends on which numbers meet first. Two orders differ in three of four sums and in one of ten
+    norms. (Until 2026-12-24: 2,048 heads of random numbers.
+    A wrong order gives another bf16 number in 2 to 9 of 524,288 of those, so the first order asked was taken; on an AMD W7900D it was
+    the wrong one, and one norm in some 200,000 differed from PyTorch's in its last bit.)"""
+    rng = torch.Generator().manual_seed(seed)
+    out = []
+    for large, least, most in (([2.0 ** 24, -2.0 ** 24], 8, 40), ([4096.0, 256.0, 256.0, 16.0], 3, 12)):
+        ones = (torch.arange(N - len(large)) < torch.randint(least, most + 1, (n, 1), generator=rng)).float()
+        rows = torch.cat([torch.tensor(large).expand(n, -1), ones], 1)
+        out.append(rows.gather(1, torch.rand(n, N, generator=rng).argsort(1)))
+    return tuple(out)
+
+
 def reduction_order(device):
-    """The order in which this PyTorch adds up the 64 channels of a head (``leaf`` in block_cuda.cu), found by comparing the
-    kernel's sums and norms with ``torch.sum`` and ``torch.norm`` on wide-ranged random numbers; None if none of the known
-    orders reproduces them (then the module code is used)."""
+    """The order in which this PyTorch adds up the 64 channels of a head (``leaf`` in block_cuda.cu): the only one with which the
+    kernel's sums and norms of ``telling_rows`` are those of ``torch.sum`` and ``torch.norm``; None if there is none (then the module
+    code is used)."""
     if device not in _orders:
-        rng = torch.Generator().manual_seed(0)
-        x = torch.randn(256, 8, N, generator=rng) * torch.exp2(torch.randint(-6, 7, (256, 8, N), generator=rng).float())
-        x = x.bfloat16().to(device)
         with torch.no_grad(), torch.autocast(device.type, enabled=False):
-            want = torch.sum(x, -1), torch.norm(x, 2.0, -1)
-            same = lambda order: all(torch.equal(a, b) for a, b in zip(_ops().head_sum(x.flatten(1), order), want))
-            _orders[device] = next((order for order in range(3) if same(order)), None)
+            sums, norms = (x.bfloat16().to(device).view(-1, 8, N) for x in telling_rows())
+            want = torch.sum(sums, -1), torch.norm(norms, 2.0, -1)
+            got = lambda order: (_ops().head_sum(sums.flatten(1), order)[0], _ops().head_sum(norms.flatten(1), order)[1])
+            found = [order for order in range(3) if all(torch.equal(a, b) for a, b in zip(got(order), want))]
+            _orders[device] = found[0] if len(found) == 1 else None
         print("[rwkvserve] fused block " + ("active" if _orders[device] is not None else
               "off: PyTorch's reduction order is unknown to the kernel, using the module code"), flush=True)
     return _orders[device]
