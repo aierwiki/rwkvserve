@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import re
 from io import BytesIO
 from threading import Lock
 from uuid import uuid4
@@ -14,12 +15,47 @@ from rwkvserve.api.protocol import (
 from rwkvserve.api.tools import uses_tools
 
 
-IMAGE_TYPES = {"data:image/png;base64": "PNG", "data:image/jpeg;base64": "JPEG",
-               "data:image/webp;base64": "WEBP"}
-# Limits on one inline image (request guards). In-process callers with trusted inputs (e.g. benchmark evaluation) may
+IMAGE_URL = re.compile(r"data:image/[\w.+-]+;base64")
+# What an inline image may be (Pillow's names; MPO: the JPEG of many phones, with a second picture behind the first one).
+# The bytes decide, not the type its data URL names: a JPEG sent as image/png or image/jpg is common.
+IMAGE_FORMATS = ("PNG", "JPEG", "MPO", "WEBP", "GIF")
+# Limits on one inline image (request guards): a photo of a phone has up to 50 million pixels, a full-screen screenshot
+# with a photo on it more than 10 MiB as a PNG. In-process callers with trusted inputs (e.g. benchmark evaluation) may
 # raise them: they are read at call time.
-MAX_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_IMAGE_PIXELS = 20_000_000
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+
+
+def image_payload(url) -> bytes:
+    """The bytes of an inline image data URL."""
+    prefix, _, data = url.partition(",")
+    if not IMAGE_URL.fullmatch(prefix) or not data:
+        raise ValueError("Use a PNG, JPEG, WebP or GIF image data URL")
+    check_payload_size(data)
+    try:
+        payload = base64.b64decode(data, validate=True)
+    except binascii.Error as error:
+        raise ValueError("Invalid inline image") from error
+    check_payload_size(data, payload)
+    return payload
+
+
+def open_image(payload):
+    """The picture of these bytes with its header read, no pixels yet; ValueError when there is none, when it is of
+    another format than IMAGE_FORMATS or above MAX_IMAGE_PIXELS."""
+    from PIL import Image
+
+    try:
+        image = Image.open(BytesIO(payload))
+    except Image.DecompressionBombError as error:
+        raise ValueError(f"The image has more than {MAX_IMAGE_PIXELS / 1e6:g} million pixels") from error
+    except OSError as error:   # among them UnidentifiedImageError
+        raise ValueError("Invalid inline image") from error
+    if image.format not in IMAGE_FORMATS:
+        raise ValueError(f"The image is a {image.format} file: use PNG, JPEG, WebP or GIF")
+    if image.width * image.height > MAX_IMAGE_PIXELS:
+        raise ValueError(f"The image has {image.width} x {image.height} pixels, more than {MAX_IMAGE_PIXELS / 1e6:g} million")
+    return image
 
 
 def check_payload_size(data: str, payload: bytes = None) -> None:
@@ -88,22 +124,12 @@ def shown_rgb(image):
 
 
 def decode_image(url):
-    """The picture of an inline data URL as it is shown (``shown_rgb``)."""
-    from PIL import Image, UnidentifiedImageError
-
-    prefix, _, data = url.partition(",")
-    if prefix not in IMAGE_TYPES or not data:
-        raise ValueError("Use a PNG, JPEG or WebP image data URL")
-    check_payload_size(data)
-    try:
-        payload = base64.b64decode(data, validate=True)
-        check_payload_size(data, payload)
-        with Image.open(BytesIO(payload)) as image:
-            if image.format != IMAGE_TYPES[prefix] or image.width * image.height > MAX_IMAGE_PIXELS:
-                raise ValueError("Image format or dimensions do not match the accepted limits")
+    """The picture of an inline data URL as it is shown (``shown_rgb``); of a moving one the first frame."""
+    with open_image(image_payload(url)) as image:
+        try:
             return shown_rgb(image)
-    except (binascii.Error, UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
-        raise ValueError("Invalid inline image") from error
+        except OSError as error:   # the pixels are cut off or broken
+            raise ValueError("Invalid inline image") from error
 
 
 def read_question(messages):

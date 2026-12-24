@@ -306,10 +306,10 @@ for chunk in stream:
     print(getattr(delta, "reasoning_content", None) or delta.content or "", end="", flush=True)
 ```
 
-Pictures: PNG, JPEG or WebP data URLs (`data:image/png;base64,...`), up to 8 MiB and 20 million pixels each, at most 64
+Pictures: PNG, JPEG, WebP or GIF data URLs (`data:image/png;base64,...`; of a GIF the first frame), up to 20 MiB and 50 million pixels each, at most 64
 image readings a conversation by default (`--reader-max-images`; follow-up re-reads take only the room the
 conversation's own pictures leave, those sent later included). A picture is read as it is shown: one stored on its side with an EXIF orientation (a phone
-photo) is turned first; transparency is dropped (the pixels' own colour). Anything else, an `http(s)://` address
+photo) is turned first; clear parts get a white ground (a black one under light drawings). Anything else, an `http(s)://` address
 included, is a 400 error that says what is accepted; the server does not fetch addresses. On a GPU the loader reads one
 small picture before the server takes requests, so the CUDA kernels built on first use (minutes on a machine that has not
 built them yet) are built at start, not during the first request.

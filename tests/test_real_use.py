@@ -7,7 +7,10 @@
   vision tower's rotary embedding, the RWKV pass over an image segment). The loader now reads one small picture before
   the server takes requests (``ReaderRunner.warm_up``, on GPUs).
 - A diagram saved without a background came out black on black: the alpha channel was dropped, and the colour stored
-  under the clear parts is black. Clear parts now get a white ground (``shown_rgb``)."""
+  under the clear parts is black. Clear parts now get a white ground (``shown_rgb``).
+- 11 of 604 full-screen screenshots were refused (400): PNG files of 2880 x 1800 with a photo on them are above the 8 MiB
+  that one picture could have. The limits are now 20 MiB and 50 million pixels (a phone's photo), and what a picture is
+  is read from its bytes: many clients name the type wrongly (``open_image``)."""
 import base64
 import warnings
 from io import BytesIO
@@ -20,6 +23,7 @@ from PIL import Image, ImageOps
 from rwkvserve.api.api_server import create_app
 from rwkvserve.api.model_manager import ModelConfig, ModelManager
 from rwkvserve.api.protocol import ChatMessage
+from rwkvserve.api import vision_chat
 from rwkvserve.api.vision_chat import decode_image, orientation, shown_rgb, shown_size
 from rwkvserve.inference.vision_reader import ReaderRunner, warm_up_messages
 
@@ -70,6 +74,63 @@ def test_a_picture_without_or_with_a_broken_orientation_stays_as_it_is():
         plain.save(buffer, "PNG", exif=exif.tobytes())
         with Image.open(BytesIO(buffer.getvalue())) as image:
             assert orientation(image) == 1 and shown_size(image) == (30, 20)
+
+
+def as_file(image, fmt, kind, **options):
+    """The data URL of a picture saved as fmt and sent as image/<kind>."""
+    buffer = BytesIO()
+    image.save(buffer, fmt, **options)
+    return f"data:image/{kind};base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+@pytest.mark.parametrize("fmt, kind", [("JPEG", "png"), ("JPEG", "jpg"), ("MPO", "jpeg"), ("GIF", "gif"), ("PNG", "x-png"), ("WEBP", "jpeg")])
+def test_the_bytes_say_what_a_picture_is(rand, fmt, kind):
+    first, second = Image.new("RGB", (48, 32), (200, 30, 30)), Image.new("RGB", (48, 32), (30, 30, 200))
+    url = as_file(first, fmt, kind, **(dict(save_all=True, append_images=[second]) if fmt in ("MPO", "GIF") else {}))
+    with Image.open(BytesIO(vision_chat.image_payload(url))) as image:
+        assert image.format == fmt and getattr(image, "n_frames", 1) == (2 if fmt in ("MPO", "GIF") else 1)
+    shown = decode_image(url)
+    assert shown.mode == "RGB" and all(abs(a - b) < 8 for a, b in zip(shown.getpixel((20, 20)), (200, 30, 30)))   # the first one
+    assert ReaderRunner(rand)._inspect(url).size == (48, 32)
+
+
+def test_a_full_screen_screenshot_and_a_phone_photo_are_not_too_large(rand):
+    g = torch.Generator().manual_seed(1)
+    noise = Image.frombytes("RGB", (2000, 1600), bytes(torch.randint(0, 256, (2000 * 1600 * 3,), generator=g, dtype=torch.uint8).numpy()))
+    screenshot, photo = as_file(noise, "PNG", "png", compress_level=0), as_file(Image.new("L", (8064, 6048), 90), "JPEG", "jpeg")
+    assert len(vision_chat.image_payload(screenshot)) > 9 * 2 ** 20
+    assert decode_image(screenshot).tobytes() == noise.tobytes()
+    runner = ReaderRunner(rand)
+    assert runner._inspect(screenshot).size == (2000, 1600) and runner._inspect(photo).size == (8064, 6048)
+    assert decode_image(photo).size == (8064, 6048)
+
+
+def test_what_is_refused_says_why(rand, monkeypatch):
+    small = Image.new("RGB", (40, 30), "red")
+    whole = as_file(small.resize((400, 300)), "JPEG", "jpeg")
+    broken = as_file(Image.effect_noise((300, 300), 60), "PNG", "png")
+    cases = [("https://example.com/a.png", "Use a PNG, JPEG, WebP or GIF"), ("data:text/plain;base64,QUJD", "Use a PNG, JPEG, WebP or GIF"),
+             ("data:image/png;base64,", "Use a PNG, JPEG, WebP or GIF"), ("data:image/png;base64,AAAA", "Invalid inline image"),
+             ("data:image/png;base64,A*A", "Invalid inline image"), (as_file(small, "BMP", "png"), "is a BMP file")]
+    monkeypatch.setattr(vision_chat, "MAX_IMAGE_PIXELS", 100_000)
+    cases.append((whole, "400 x 300 pixels, more than 0.1 million"))
+    with app_client(ReaderRunner(rand)) as client:
+        for url, why in cases:
+            for read in (decode_image, ReaderRunner(rand)._inspect):
+                with pytest.raises(ValueError, match=why):
+                    read(url)
+            said = client.post("/v1/chat/completions", json=dict(model="reader", messages=[dict(role="user", content=[
+                dict(type="text", text="What is it?"), dict(type="image_url", image_url=dict(url=url))])]))
+            assert said.status_code == 400 and why in said.json()["message"]
+    with pytest.raises(ValueError, match="Invalid inline image"):   # cut off in its pixels: the header is all right
+        decode_image(broken[:len(broken) // 2 // 4 * 4 + broken.index(",") % 4 + 1])
+    monkeypatch.setattr(vision_chat, "MAX_IMAGE_BYTES", 500)
+    with pytest.raises(ValueError, match="Image payload exceeds"):
+        decode_image(whole)
+    monkeypatch.undo()
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)            # Pillow's own guard against pictures that unpack to too much
+    with pytest.raises(ValueError, match="more than 50 million"):
+        decode_image(whole)
 
 
 def messages(url):

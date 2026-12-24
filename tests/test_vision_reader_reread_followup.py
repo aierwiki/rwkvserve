@@ -36,7 +36,8 @@ import pytest
 import torch
 
 from rwkvserve.api.protocol import ChatMessage
-from rwkvserve.inference.vision_reader import ImageRef, PrefillJob, ReaderRunner, _image_payload
+from rwkvserve.api.vision_chat import image_payload
+from rwkvserve.inference.vision_reader import ImageRef, PrefillJob, ReaderRunner
 
 from rwkvtune.vision.reader import VisionReaderRWKV
 from rwkvtune.vision.reader.model import ASSISTANT_THINK, clean_question
@@ -66,7 +67,7 @@ def msg(role, content):
 
 
 def sha(url):
-    return hashlib.sha256(_image_payload(url)[0]).hexdigest()
+    return hashlib.sha256(image_payload(url)).hexdigest()
 
 
 def marker(vr, think):

@@ -92,7 +92,6 @@ prefill batches get a side stream on every device.
 
 import asyncio
 import base64
-import binascii
 import collections
 import concurrent.futures
 import contextlib
@@ -153,21 +152,6 @@ def official_tokenizer():
     from rwkvserve.data.tokenizers import RWKVTokenizer
     vocab = os.path.join(os.path.dirname(__file__), "..", "data", "tokenizers", "vocab", "rwkv_vocab_v20230424.txt")
     return RWKVTokenizer(os.path.normpath(vocab), eos_token=STOP)
-
-
-def _image_payload(url: str) -> Tuple[bytes, str]:
-    """Bytes of an inline image data URL, with the limits of api/vision_chat.decode_image (MAX_IMAGE_BYTES)."""
-    from rwkvserve.api.vision_chat import IMAGE_TYPES, check_payload_size
-    prefix, _, data = url.partition(",")
-    if prefix not in IMAGE_TYPES or not data:
-        raise ValueError("Use a PNG, JPEG or WebP image data URL")
-    check_payload_size(data)
-    try:
-        payload = base64.b64decode(data, validate=True)
-    except binascii.Error as error:
-        raise ValueError("Invalid inline image") from error
-    check_payload_size(data, payload)
-    return payload, IMAGE_TYPES[prefix]
 
 
 @dataclass
@@ -503,17 +487,11 @@ class ReaderRunner:
         return some, image_places(len(urls))[-len(some):] if len(some) > 1 else [""] * len(some)
 
     def _inspect(self, url) -> ImageRef:
-        from PIL import Image, UnidentifiedImageError
         from rwkvserve.api import vision_chat
 
-        payload, fmt = _image_payload(url)
-        try:
-            with Image.open(BytesIO(payload)) as image:   # header only
-                if image.format != fmt or image.width * image.height > vision_chat.MAX_IMAGE_PIXELS:
-                    raise ValueError("Image format or dimensions do not match the accepted limits")
-                size = vision_chat.shown_size(image)   # as decode_image turns it
-        except (UnidentifiedImageError, OSError) as error:
-            raise ValueError("Invalid inline image") from error
+        payload = vision_chat.image_payload(url)
+        with vision_chat.open_image(payload) as image:   # header only
+            size = vision_chat.shown_size(image)         # as decode_image turns it
         return ImageRef(url, hashlib.sha256(payload).hexdigest(), "", False, size)
 
     def image_positions(self, size) -> Tuple[int, int]:
