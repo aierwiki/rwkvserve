@@ -74,6 +74,9 @@ class ModelConfig:
     # <tool_response>) or "json" (a ```json fence); a request can override it with its "tool_format" field. Calls in replies
     # are found in both.
     tool_format: str = "tags"
+    # A call of an offered function can only become one that can be run: whole JSON with its arguments, the required ones
+    # all there (rwkvserve.inference.call_guard); a request can turn it on or off with its "tool_guard" field.
+    tool_guard: bool = True
 
     # The most tokens of a reply when the request names no limit of its own (max_tokens or max_completion_tokens absent
     # or null). None: the protocol's defaults, 100 for a limit left out; a null one is 1024 in a chat, 16 in a completion.
@@ -100,9 +103,10 @@ class ModelConfig:
     def __post_init__(self):
         if self.device == "auto":
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        from rwkvserve.api.tools import tool_format_setting
+        from rwkvserve.api.tools import tool_format_setting, tool_guard_setting
         from rwkvserve.inference.vision_reader import followup_setting
         self.tool_format = tool_format_setting(self.tool_format)
+        self.tool_guard = tool_guard_setting(self.tool_guard)
         if self.default_max_tokens is not None and (isinstance(self.default_max_tokens, bool)
                                                     or not isinstance(self.default_max_tokens, int)
                                                     or self.default_max_tokens < 1):
@@ -215,6 +219,7 @@ class ModelConfig:
             pp_layers=config_dict.get("pp_layers"),
             dp_worker_threads=config_dict.get("dp_worker_threads"),
             tool_format=config_dict.get("tool_format", "tags"),
+            tool_guard=config_dict.get("tool_guard", True),
             default_max_tokens=config_dict.get("default_max_tokens"),
             reader_reread=config_dict.get("reader_reread", True),
             reader_reread_followup=config_dict.get("reader_reread_followup", "auto"),
@@ -397,6 +402,7 @@ class ModelManager:
             state_cache=state_cache,
             reasoning_parser=self._reasoning_parser,
             tool_format=config.tool_format,
+            tool_guard=config.tool_guard,
             **chat_kwargs,
         )
 
@@ -615,6 +621,7 @@ class ModelManager:
             path: /path/to/model2
             device: cuda:1
             tool_format: json              # function calls in the prompt: tags / json (default tags)
+            tool_guard: true               # a call of an offered function can only be one that can be run (default true)
             default_max_tokens: 2048       # the length of a reply when the request names none (default 100)
           - name: reader
             path: /path/to/reader_export

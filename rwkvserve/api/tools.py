@@ -54,7 +54,7 @@ import itertools
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from rwkvserve.api.protocol import ChatMessage, FunctionCall, TextPart, ToolCall
@@ -72,6 +72,13 @@ def tool_format_setting(value) -> str:
     """``value`` if it names a format, else ValueError."""
     if not isinstance(value, str) or value not in TOOL_FORMATS:
         raise ValueError(f"tool_format must be one of {', '.join(map(repr, TOOL_FORMATS))}, not {value!r}")
+    return value
+
+
+def tool_guard_setting(value) -> bool:
+    """``value`` if it is true or false, else ValueError."""
+    if not isinstance(value, bool):
+        raise ValueError(f"tool_guard must be true or false, not {value!r}")
     return value
 
 
@@ -99,6 +106,8 @@ class ToolPrompt:
     messages: List[ChatMessage]   # the conversation in system, user and assistant messages
     names: List[str]              # the functions the reply may call; none: it is all text
     opener: str = ""              # the beginning of a call, for a reply that has to be one
+    functions: List[Dict[str, Any]] = field(default_factory=list)   # these functions as the model is shown them
+    format: str = "tags"
 
 
 def prepare_tools(messages: Sequence[ChatMessage], tools: Any = None, tool_choice: Any = None,
@@ -116,7 +125,8 @@ def prepare_tools(messages: Sequence[ChatMessage], tools: Any = None, tool_choic
         own = list(itertools.takewhile(lambda m: m.role == "system", out))
         out[:len(own)] = [ChatMessage(
             role="system", content="\n".join([m.content for m in own if m.content] + [shown]))]
-    return ToolPrompt(out, [f["name"] for f in offered], _opener(offered, tool_format) if forced else "")
+    return ToolPrompt(out, [f["name"] for f in offered], _opener(offered, tool_format) if forced else "", offered,
+                      tool_format)
 
 
 def _opener(offered: List[Dict[str, Any]], tool_format: str) -> str:

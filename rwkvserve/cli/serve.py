@@ -376,6 +376,15 @@ Use --pp N to split each model's layers across N GPUs in one process:
              "RWKV-7 G1 formats. Calls in replies are found in both. A request's \"tool_format\" overrides it. Also "
              "the YAML key tool_format",
     )
+    tool_group.add_argument(
+        "--tool-guard",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Let a call of an offered function only become one that can be run: whole JSON, that function's arguments "
+             "with the required ones all there and values of their types. On by default; which function is called stays "
+             "the model's choice, and what is not a call is never touched. A request's \"tool_guard\" (true / false) "
+             "overrides it. Also the YAML key tool_guard",
+    )
 
     reader_group = parser.add_argument_group("Vision reader arguments (rwkv7_vision_reader checkpoints)")
     reader_group.add_argument(
@@ -730,6 +739,8 @@ Use --pp N to split each model's layers across N GPUs in one process:
         # a model file's tool and reader settings hold unless the flag is given
         if args.tool_format is not None:
             config.tool_format = args.tool_format
+        if args.tool_guard is not None:
+            config.tool_guard = args.tool_guard
         if args.default_max_tokens is not None:
             if args.default_max_tokens < 1:
                 parser.error("--default-max-tokens must be at least 1")

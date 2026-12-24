@@ -422,7 +422,7 @@ def test_a_forced_call_of_the_text_service(client, writes):
     message = body["choices"][0]["message"]
     assert message == {"role": "assistant", "content": None, "reasoning_content": None, "name": None, "tool_calls": [
         call("find_free_slots", ARGUMENTS, message["tool_calls"][0]["id"])]}
-    seen = writes("tiny", "\n{}")
+    seen = writes("tiny", reply)
     result = dict(RESULT, tool_call_id=message["tool_calls"][0]["id"], content=[text_part(RESULT["content"])])
     post(client, "tiny", [ASK, message, result], tools=[SLOTS, EVENT], tool_choice="required")
     assert seen[0][0] == TOK.encode(SECOND) and seen[0][0][:len(TOK.encode(FIRST))] == TOK.encode(FIRST)
@@ -495,7 +495,7 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
     hits = []
     lookup = service("reader").state_cache.lookup
     monkeypatch.setattr(service("reader").state_cache, "lookup", lambda k: hits.append(lookup(k)) or hits[-1])
-    answer = post(client, "reader", talk, tools=[WEATHER], tool_choice=named("weather")).json()["choices"][0]
+    answer = post(client, "reader", talk, tools=[WEATHER], tool_choice=named("weather"), tool_guard=False).json()["choices"][0]
     assert (answer["message"]["content"], answer["finish_reason"]) == (OPEN + 'weather","argumentsRain.', "stop")   # not a call after all
     # the picture came after its question: the service says it again behind the result (test_vision_reader_ask_again.py)
     asked = prepare_tools(ask_again([ChatMessage(**m) for m in talk], TOK), [WEATHER], "required", "json").messages
@@ -524,7 +524,7 @@ def test_a_forced_call_after_the_thinking(client, writes, monkeypatch, parser, c
         assert got == [(None, thought, [W], "tool_calls") if parser else
                        (thought + "</think>", None, [W], "tool_calls")] * 2
         assert all(TOK.decode(list(prompt_ids)).endswith("\n\nAssistant: <think>") for prompt_ids, _, _ in seen)
-        assert [params["enforcer"].closed_by for _, params, _ in seen] == [closes] * 4
+        assert [params["enforcer"].guards[0].closed_by for _, params, _ in seen] == [closes] * 4
 
 
 @pytest.mark.parametrize("message, fields", BAD, ids=range(len(BAD)))
@@ -586,6 +586,70 @@ def test_a_request_without_tools_is_served_as_before(client, writes, monkeypatch
                                   "logit_bias": None, "enforcer": None, **stops}
 
 
+# ---------------------------------------------------------------------------------------------- the call guard
+WRONG = '{"name":"weather","arguments":{"town":"Oslo"}}'       # the argument is called city
+
+
+@pytest.fixture
+def wishes(client, monkeypatch):
+    """wishes(model, *texts): the model writes the first of these texts that goes on from what it has said, and has the
+    others in mind: what a guard refuses gives way to the next one. Returns the guards of its replies."""
+    def setup(name, *texts):
+        engine, guards = service(name).engine, []
+
+        def script(seqs, logits):
+            for seq, row in zip(seqs, logits):
+                if not seq.generated_tokens:
+                    guards.append(seq.enforcer)
+                said = TOK.decode(seq.generated_tokens)
+                row.zero_()
+                for k, text in enumerate(t[len(said):] + "\n\n" for t in texts if t.startswith(said)):
+                    row[TOK.encode(text)[0]] = max(row[TOK.encode(text)[0]], 10 - k)
+            RWKVEngine._mask_logits(seqs, logits)
+        monkeypatch.setattr(engine, "_mask_logits", script)
+        return guards
+    return setup
+
+
+@pytest.mark.parametrize("model", ["tiny", "reader"])
+def test_a_free_call_is_guarded_from_the_tag_on(client, wishes, model):
+    """The model writes an argument the function does not have: with the guard the client gets a call it can run, without
+    it (the server's setting or the request's field) what the model wrote. Text and other JSON are left alone."""
+    before = "" if model == "reader" else " "            # the reader's prompt ends with ">", the text model's with ":"
+    wrong, right = (f"{before}Look.\n<tool_call>\n{c}\n</tool_call>" for c in (WRONG, OSLO))
+
+    def got(*texts, **kw):
+        guards = wishes(model, *texts)
+        choice = post(client, model, [ASK], tools=[WEATHER], tool_format="tags", **kw).json()["choices"][0]
+        calls = [json.loads(c["function"]["arguments"]) for c in choice["message"].get("tool_calls") or []]
+        return (choice["message"]["content"] or "").strip(), calls, guards[0]
+    text, calls, guard = got(wrong, right)
+    assert (text, calls) == ("Look.", [{"city": "Oslo"}]) and guard is not None
+    assert got(wrong, right, tool_guard=False) == ("Look.", [{"town": "Oslo"}], None)
+    service(model).tool_guard = False
+    try:
+        assert got(wrong, right)[1:] == ([{"town": "Oslo"}], None)
+        assert got(wrong, right, extra_body={"tool_guard": True})[1] == [{"city": "Oslo"}]
+    finally:
+        service(model).tool_guard = True
+    other = '```json\n{"name": "Alice", "town": "Oslo"}\n```\nThat is all.'
+    assert got(before + other)[:2] == (other, []) and got(right)[:2] == ("Look.", [{"city": "Oslo"}])
+    assert "tool_guard" in post(client, model, [ASK], tools=[WEATHER], tool_guard="no", status=400).text
+
+
+def test_the_guards_of_a_conversation_are_made_once(client, writes, monkeypatch):
+    sets = service("tiny")._call_sets
+    sets.clear()
+    for tools in ([WEATHER], [WEATHER], [WEATHER, EVENT], [WEATHER]):
+        writes("tiny", f"<tool_call>\n{OSLO}\n</tool_call>")
+        post(client, "tiny", [ASK], tools=tools, tool_format="tags")
+    assert len(sets) == 2 and [len(s.grammar.functions) for s in sets.values()] == [2, 1]
+    monkeypatch.setattr(async_serving_chat, "CALL_SETS", 1)
+    writes("tiny", "No.")
+    post(client, "tiny", [ASK], tools=[SLOTS], tool_format="tags")
+    assert len(sets) == 2 and list(sets.values())[-1].grammar.functions.keys() == {b"find_free_slots"}   # the oldest went
+
+
 # ---------------------------------------------------------------------------------------------- the setting
 def test_the_setting(client, writes, tmp_path, monkeypatch):
     request = {"tools": [WEATHER], "tool_choice": "required"}
@@ -609,6 +673,14 @@ def test_the_setting(client, writes, tmp_path, monkeypatch):
         assert loaded.chat_service.tool_format == value
         config = ModelConfig(name="dp", path=str(path), device="cpu", gpu_ids=[0, 1], tool_format=value)
         assert DataParallelEngine.from_config(config, device="cpu").worker_config.tool_format == value
+    for value in (True, False):
+        config = ModelConfig(name=f"guard-{value}", path=str(path), device="cpu", dtype="fp32", tool_guard=value)
+        assert manager.load_model(config).chat_service.tool_guard is value
+        config = ModelConfig(name="dp", path=str(path), device="cpu", gpu_ids=[0, 1], tool_guard=value)
+        assert DataParallelEngine.from_config(config, device="cpu").worker_config.tool_guard is value
+    assert ModelConfig(name="m", path="p").tool_guard is True
+    with pytest.raises(ValueError, match="tool_guard"):
+        ModelConfig(name="m", path="p", tool_guard="yes")
     assert ModelConfig(name="m", path="p").tool_format == "tags"
     for bad in ("xml", None, True):
         with pytest.raises(ValueError, match="tool_format"):
@@ -619,17 +691,18 @@ def test_the_setting(client, writes, tmp_path, monkeypatch):
     seen = []
 
     def fake_create_app(models=None, **kwargs):
-        seen.append([m.tool_format for m in models])
+        seen.append([m.tool_format for m in models] + [m.tool_guard for m in models if not m.tool_guard])
         raise KeyboardInterrupt   # main() stops here: "Server stopped", exit code 0
     monkeypatch.setattr(serve, "create_app", fake_create_app)
     file = tmp_path / "models.yaml"
     file.write_text(yaml.safe_dump({"models": [{"name": "a", "path": str(path), "tool_format": "json"},
                                                {"name": "b", "path": str(path)}]}))
     for argv in (["--model-config", str(file)], ["--model-config", str(file), "--tool-format", "json"],
-                 ["--model-path", str(path)], ["--model-path", str(path), "--tool-format", "json"]):
+                 ["--model-path", str(path)], ["--model-path", str(path), "--tool-format", "json"],
+                 ["--model-path", str(path), "--no-tool-guard"], ["--model-path", str(path), "--tool-guard"]):
         monkeypatch.setattr(sys, "argv", ["rwkvserve", "--device", "cpu", *argv])
         assert serve.main() == 0
-    assert seen == [["json", "tags"], ["json", "json"], ["tags"], ["json"]]
+    assert seen == [["json", "tags"], ["json", "json"], ["tags"], ["json"], ["tags", False], ["tags"]]
 
 
 def test_calls_come_through_the_data_parallel_service_and_the_request_log(client, writes, tmp_path, monkeypatch):

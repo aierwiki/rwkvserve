@@ -252,15 +252,17 @@ def test_the_request_reaches_the_worker_unchanged(text_ref, text_dp, aloop):
 
 def test_requests_with_tools_equal_the_in_process_service(text_ref, text_dp, aloop):
     """Tools, calls and results cross to the worker as they are: its service writes the prompt and opens a forced call
-    (this model writes none, so its reply is the beginning of the call and text)."""
+    (this model writes none: without the call guard its reply is the beginning of the call and text; with it, a call
+    unless max_tokens cuts it)."""
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"properties": {"a": {"type": "string"}}}}}]
     called = PROMPTS[1] + [{"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f"}}]},
                            {"role": "tool", "tool_call_id": "1", "content": [text_part("4")]}]
-    cases = [(PROMPTS[1], {}), (PROMPTS[1], {"tool_choice": "required"}), (called, {}),
-             (called, {"tool_format": "json"})]
+    cases = [(PROMPTS[1], {}), (PROMPTS[1], {"tool_choice": "required", "tool_guard": False}), (called, {}),
+             (called, {"tool_format": "json"}), (PROMPTS[1], {"tool_choice": "required"})]
     want = [answer(chat(aloop, text_ref, m, tools=tools, **kw)) for m, kw in cases]
     assert [answer(chat(aloop, text_dp, m, tools=tools, **kw)) for m, kw in cases] == want
     assert len({w[1]["prompt_tokens"] for w in want}) == 4 and want[1][0][0][0].startswith("<tool_call>")
+    assert want[4][0] != want[1][0]                     # the guard, on by default, works in the worker as well
     bad = chat(aloop, text_dp, PROMPTS[1], tools=tools, tool_choice="any")
     assert isinstance(bad, ErrorResponse) and "tool_choice" in bad.message
 

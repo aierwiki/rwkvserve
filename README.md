@@ -260,6 +260,7 @@ With `tags`, RWKV-7 G1m 1.5B decides by itself whether a function is needed: ove
 
 - The tools are a JSON list in the system message, after the client's own. An empty line ends a turn in RWKV's chat format, so requests with tools lose the empty lines of all their texts.
 - Calls are found in both formats whatever the setting is. A call is valid JSON with the name of an offered function; everything else (code, other JSON, a call that `max_tokens` cuts) is returned as text. `max_tokens` is 100 unless the request sets it, which is little for a call.
+- A call of an offered function can only become one that can be run: whole JSON, that function's own arguments with the required ones all there, values of their types (strings, booleans, `enum`, arrays and objects with their items and properties; where a number belongs a string is let through too). Which function is called stays the model's choice: when it names one that nobody offered it is not made to call another, its reply is text (with `"required"` or a named function the first call is always an offered one). Text outside of calls is never touched, and a call the model gets right by itself stays the same token by token. Not guarded: a `` ```json `` fence the model opens by itself, which may hold any JSON. `--no-tool-guard`, the YAML key `tool_guard` or a request's `"tool_guard": false` turns it off.
 - `"required"` and a named function begin the call for the model, up to the function's name (up to its arguments when only one can be called), after its thinking if the prompt opens a think block.
 - For vision readers a result is a user message: its images are read as usual, and one without images re-reads the last ones with its text, as any follow-up does (`"reread_followup": "off"` avoids that).
 - HTTP 400: malformed tools, an unknown `tool_choice`, a `tool` message that answers no earlier call, tools together with a JSON `response_format`.
@@ -367,6 +368,8 @@ Tool calls:
   --tool-format {json,tags}   How calls and their results are written in the prompt: <tool_call> and <tool_response>
                               tags (tags, the default), or a ```json fence and "Function output:" (json); a
                               request's "tool_format" overrides it. YAML: tool_format
+  --no-tool-guard             Leave calls as the model writes them. By default a call of an offered function can only
+                              become one that can be run; a request's "tool_guard" overrides it. YAML: tool_guard
 
 Vision reader (rwkv7_vision_reader):
   --reader-reread-followup {off,last,auto,all,N}

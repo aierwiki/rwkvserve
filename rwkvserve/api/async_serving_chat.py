@@ -16,6 +16,8 @@ and response assembly are shared. The messages it gets never have anything of a 
 """
 
 import asyncio
+import json
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Union, TYPE_CHECKING
 
@@ -33,8 +35,17 @@ from rwkvserve.api.protocol import (
     UsageInfo,
 )
 from rwkvserve.api.serving_engine import ServingEngine
-from rwkvserve.api.tools import ToolCallParser, ToolPrompt, prepare_tools, tool_format_setting, uses_tools
+from rwkvserve.api.tools import (
+    TOOL_FORMATS,
+    ToolCallParser,
+    ToolPrompt,
+    prepare_tools,
+    tool_format_setting,
+    tool_guard_setting,
+    uses_tools,
+)
 from rwkvserve.engine.core import RWKVEngine
+from rwkvserve.inference.call_guard import CallGuard, CallSet, CallTokens, Guards
 from rwkvserve.inference.structured_output import (
     create_enforcer,
     is_structured_output_available,
@@ -44,6 +55,9 @@ from rwkvserve.inference.think_guard import ThinkGuard, ThinkTokens
 if TYPE_CHECKING:
     from rwkvserve.inference.state_cache import StateCache
     from rwkvserve.reasoning.base import ReasoningParser
+
+
+CALL_SETS = 64   # lists of functions whose guards are kept: a client sends the same list with every request
 
 
 @dataclass
@@ -60,8 +74,15 @@ class PreparedPrompt:
     reasoning_prefix: str = ""
     # The functions the reply may call, and the beginning of a call for a reply that has to be one: the prompt ends
     # with it, or, when it opens a think block, the guard writes it after the thinking.
-    tool_names: List[str] = field(default_factory=list)
-    opener: str = ""
+    tools: Optional[ToolPrompt] = None
+
+    @property
+    def tool_names(self) -> List[str]:
+        return self.tools.names if self.tools else []
+
+    @property
+    def opener(self) -> str:
+        return self.tools.opener if self.tools else ""
 
     @property
     def begun(self) -> str:
@@ -97,16 +118,21 @@ class AsyncChatCompletionService(ServingEngine):
         state_cache: Optional["StateCache"] = None,
         reasoning_parser: Optional["ReasoningParser"] = None,
         tool_format: str = "tags",
+        tool_guard: bool = True,
         **kwargs,
     ):
-        """tool_format: how function calls are written in the prompt (rwkvserve.api.tools); a request's own
-        "tool_format" overrides it."""
+        """tool_format: how function calls are written in the prompt (rwkvserve.api.tools). tool_guard: a call of an
+        offered function can only become one that can be run (rwkvserve.inference.call_guard). A request's own
+        "tool_format" and "tool_guard" override them."""
         super().__init__(*args, **kwargs)
         self.engine = engine
         self.state_cache = state_cache
         self.reasoning_parser = reasoning_parser
         self.tool_format = tool_format_setting(tool_format)
+        self.tool_guard = tool_guard_setting(tool_guard)
         self._think_tokens: Dict[Any, ThinkTokens] = {}
+        self._call_tokens: Dict[Any, CallTokens] = {}
+        self._call_sets: "OrderedDict[Any, CallSet]" = OrderedDict()   # the latest CALL_SETS lists of functions
 
     async def start(self):
         """Start the background inference loop."""
@@ -159,6 +185,32 @@ class AsyncChatCompletionService(ServingEngine):
                                                   [*prepared.stop_token_ids, self.tokenizer.eos_token_id])
         then = self.tokenizer.encode("\n" + prepared.opener) if prepared.opener else ()
         return lambda: ThinkGuard(self._think_tokens[key], budget, then)
+
+    def _call_guard(self, request: ChatCompletionRequest, prepared: PreparedPrompt) -> Optional[Callable[[], CallGuard]]:
+        """Makes the guard of the function calls in each sequence of a request; None: no functions, or no guard wanted.
+
+        A ```json fence that the model opens by itself is not guarded: it may hold any JSON."""
+        tools, wanted = prepared.tools, extra_field(request, "tool_guard")
+        if not (self.tool_guard if wanted is None else tool_guard_setting(wanted)) or not tools or not tools.functions \
+                or tools.format == "json" and not tools.opener or not getattr(self.tokenizer, "idx2token", None):
+            return None
+        begin, end = TOOL_FORMATS[tools.format]
+        stops = tuple(prepared.stop_token_ids)
+        key = (json.dumps(tools.functions), end, stops)
+        if key not in self._call_sets:
+            if stops not in self._call_tokens:
+                self._call_tokens[stops] = CallTokens(self.tokenizer, [*stops, self.tokenizer.eos_token_id])
+            self._call_sets[key] = CallSet(self._call_tokens[stops], tools.functions, end)
+            if len(self._call_sets) > CALL_SETS:
+                self._call_sets.popitem(last=False)
+        self._call_sets.move_to_end(key)
+        calls = self._call_sets[key]
+        return lambda: CallGuard(calls, begin, prepared.begun, bool(prepared.reasoning_prefix), must=bool(tools.opener))
+
+    def _guard(self, request: ChatCompletionRequest, prepared: PreparedPrompt) -> Optional[Callable[[], Any]]:
+        """Makes what watches over each sequence of a request: a think guard, a call guard, both; None: nothing."""
+        makers = [m for m in (self._think_guard(request, prepared), self._call_guard(request, prepared)) if m is not None]
+        return (lambda: Guards(*(make() for make in makers))) if len(makers) > 1 else makers[0] if makers else None
 
     def _conversation(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
         """The request as it is answered: a service may add to its messages here, while their roles still say who
@@ -247,11 +299,11 @@ class AsyncChatCompletionService(ServingEngine):
                 request = request.model_copy(update={"messages": tools.messages})
             prepared = await self._prepare_prompt(request)
             if tools is not None:
-                prepared.tool_names, prepared.opener = tools.names, tools.opener
+                prepared.tools = tools
                 if prepared.begun:
                     self._open_call(prepared)
             # A JSON enforcer holds the slot: the output is constrained from its first token.
-            think_guard = self._think_guard(request, prepared) if enforcer is None else None
+            guard = self._guard(request, prepared) if enforcer is None else None
         except ValueError as e:
             return self.create_error_response(message=str(e), error_type="invalid_request_error")
 
@@ -272,8 +324,8 @@ class AsyncChatCompletionService(ServingEngine):
         seq_ids = [f"{request_id}-{i}" if n > 1 else request_id for i in range(n)]
         try:
             for seq_id in seq_ids:
-                if think_guard is not None:   # one per sequence: it follows its text
-                    sampling_params = {**sampling_params, "enforcer": think_guard()}
+                if guard is not None:   # one per sequence: it follows its text
+                    sampling_params = {**sampling_params, "enforcer": guard()}
                 await self.engine.add_request(seq_id, prepared.prompt, sampling_params,
                                               output_queue=queue, **prepared.engine_kwargs)
         except ValueError as e:

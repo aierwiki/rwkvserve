@@ -271,6 +271,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 - 工具以 JSON 列表写在系统消息里，排在客户端自己的系统消息之后。RWKV 的对话格式用空行分隔轮次，所以带工具的请求里，所有文字中的空行都会去掉。
 - 不管设成哪种格式，两种写法的调用都能识别。能解析成 JSON、且函数名在 `tools` 里的才算调用；其余内容（代码、别的 JSON、被 `max_tokens` 截断的调用）一律按文字返回。请求不写 `max_tokens` 时默认 100，对调用来说偏小。
+- 调用 `tools` 里的函数时，只能写成一个能执行的调用：JSON 完整，参数是这个函数自己的、必填的都在，值的类型对得上（字符串、布尔、`enum`、数组和对象，连同里面的元素和属性；该写数字的地方也放行字符串）。调哪个函数由模型自己定：它写了一个没有提供的函数名时，不会硬改成别的函数，回复按文字返回（`"required"` 和指定函数时，第一个调用一定是提供的函数）。调用之外的文字一律不动；模型自己写对的调用，逐 token 不变。模型自己打开的 `` ```json `` 代码块不受约束，因为里面可以是任何 JSON。用 `--no-tool-guard`、YAML 键 `tool_guard` 或请求里的 `"tool_guard": false` 关闭。
 - `"required"` 和指定函数会替模型写好调用的开头，写到函数名为止（只有一个函数可调用时，写到参数为止）；提示词开了思考时，写在思考结束之后。
 - 对视觉读图器来说，工具结果就是一条用户消息：带图就照常读图；不带图则和其他追问一样，带着这段文字把最近的图再读一遍（`"reread_followup": "off"` 可关闭）。
 - 以下情况返回 HTTP 400：工具定义有误、`tool_choice` 无法识别、`tool` 消息找不到对应的调用、工具和 JSON 形式的 `response_format` 同时使用。
@@ -306,6 +307,8 @@ Reasoning 参数:
   --tool-format {json,tags}   调用和结果在提示词里的写法：<tool_call> 和 <tool_response> 标签（tags，默认），或
                               ```json 代码块和 "Function output:"（json）；请求里的 "tool_format" 可覆盖。
                               YAML 键名 tool_format
+  --no-tool-guard             调用照模型写的原样返回。默认情况下，调用 tools 里的函数时只能写成能执行的样子
+                              （JSON 完整、参数齐全）；请求里的 "tool_guard" 可覆盖。YAML 键名 tool_guard
 
 视觉读图器参数（rwkv7_vision_reader）:
   --reader-reread-followup {off,last,auto,all,N}

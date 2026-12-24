@@ -396,6 +396,7 @@ class DataParallelEngine:
         pp_layers: Optional[List[int]] = None,
         worker_threads: Optional[int] = None,
         tool_format: str = "tags",
+        tool_guard: bool = True,
         reader_reread: bool = True,
         reader_reread_followup: Union[str, int] = "auto",
         reader_max_images: int = 64,
@@ -406,10 +407,10 @@ class DataParallelEngine:
         conversation's worker may have above the least loaded one before the conversation moves (default
         max_batch_size // 4, at least 1). pp_size: pipeline stages per worker (gpu_ids taken pp_size at a time);
         pp_layers: layers per stage. worker_threads: intra-op CPU threads per worker (default: see the module
-        docstring). tool_format: how function calls are written in the prompt. reader_reread / reader_reread_followup /
-        reader_max_images / reader_ask_again: a vision reader's re-read settings, image limit and how much of a question is said
-        again with images that come after it. The workers have all five as ModelConfig's fields of the same names and
-        defaults."""
+        docstring). tool_format: how function calls are written in the prompt. tool_guard: a call of an offered
+        function can only be one that can be run. reader_reread / reader_reread_followup / reader_max_images / reader_ask_again: a vision reader's
+        re-read settings, image limit and how much of a question is said again with images that come after it. The workers
+        have all six as ModelConfig's fields of the same names and defaults."""
         from rwkvserve.api.model_manager import ModelConfig
 
         if not gpu_ids:
@@ -447,7 +448,7 @@ class DataParallelEngine:
             cuda_graph=bool(options.pop("cuda_graph", False)), cuda_graph_sizes=options.pop("cuda_graph_sizes", None),
             engine_kwargs=options, pp_size=pp_size, pp_devices=pp_devices,
             pp_layers=list(pp_layers) if pp_layers else None, tool_format=tool_format,
-            reader_reread=reader_reread, reader_reread_followup=reader_reread_followup,
+            tool_guard=tool_guard, reader_reread=reader_reread, reader_reread_followup=reader_reread_followup,
             reader_max_images=reader_max_images, reader_ask_again=reader_ask_again,
         )
         self.reasoning_parser = reasoning_parser
@@ -503,7 +504,7 @@ class DataParallelEngine:
             enable_lora=config.enable_lora, lora_modules=config.lora_modules, reasoning_parser=reasoning_parser,
             pp_size=config.stages, pp_layers=config.pp_layers,
             worker_threads=getattr(config, "dp_worker_threads", None), tool_format=config.tool_format,
-            reader_reread=config.reader_reread, reader_reread_followup=config.reader_reread_followup,
+            tool_guard=config.tool_guard, reader_reread=config.reader_reread, reader_reread_followup=config.reader_reread_followup,
             reader_max_images=config.reader_max_images, reader_ask_again=config.reader_ask_again, **kwargs,
         )
 
