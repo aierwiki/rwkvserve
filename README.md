@@ -260,7 +260,7 @@ With `tags`, RWKV-7 G1m 1.5B decides by itself whether a function is needed: ove
 
 - The tools are a JSON list in the system message, after the client's own. An empty line ends a turn in RWKV's chat format, so requests with tools lose the empty lines of all their texts.
 - Calls are found in both formats whatever the setting is. A call is valid JSON with the name of an offered function; everything else (code, other JSON, a call that `max_tokens` cuts) is returned as text. `max_tokens` is 100 unless the request sets it, which is little for a call.
-- `"required"` and a named function begin the call for the model, after its thinking if the prompt opens a think block.
+- `"required"` and a named function begin the call for the model, up to the function's name (up to its arguments when only one can be called), after its thinking if the prompt opens a think block.
 - For vision readers a result is a user message: its images are read as usual, and one without images re-reads the last ones with its text, as any follow-up does (`"reread_followup": "off"` avoids that).
 - HTTP 400: malformed tools, an unknown `tool_choice`, a `tool` message that answers no earlier call, tools together with a JSON `response_format`.
 

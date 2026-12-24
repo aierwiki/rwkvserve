@@ -40,6 +40,10 @@ RWKV-7 G1m 1.5B, 120 small requests, greedy (2026-12-24): a reply that has to be
 the model decides, it called the right function with the right arguments in 67 % of the cases that need one and left the
 functions alone in 75 % of the others with "tags"; with "json" it hardly ever wrote a call in the fence (1 of 24).
 
+A reply that has to be a call is begun for the model, up to the function's name. With the fence or the tag alone, 48 of
+268 such replies were no call (67 requests, both formats, with and without a closed think block), with the name begun 2;
+right were 181 and 213.
+
 A client's own system message comes first, the tools follow in the same turn. An empty line ends a turn, so every text
 of such a request loses its empty lines (``clean_text``). Several calls are one block after the other; the results of
 several calls are one user message, each with the name of its function ("Function output (find):", or "find:" as the
@@ -112,7 +116,15 @@ def prepare_tools(messages: Sequence[ChatMessage], tools: Any = None, tool_choic
         own = list(itertools.takewhile(lambda m: m.role == "system", out))
         out[:len(own)] = [ChatMessage(
             role="system", content="\n".join([m.content for m in own if m.content] + [shown]))]
-    return ToolPrompt(out, [f["name"] for f in offered], TOOL_FORMATS[tool_format][0] if forced else "")
+    return ToolPrompt(out, [f["name"] for f in offered], _opener(offered, tool_format) if forced else "")
+
+
+def _opener(offered: List[Dict[str, Any]], tool_format: str) -> str:
+    """The beginning of a call as far as it is sure: up to the function's name, or up to its arguments when only one is
+    offered. The fence or the tag alone is no guarantee: a model may go on in words. It ends where the tokens of a call
+    written in one piece have a boundary, too."""
+    call = '{"name":"' if len(offered) > 1 else _dumps({"name": offered[0]["name"], "arguments": ""})[:-len('":""}')]
+    return f"{TOOL_FORMATS[tool_format][0]}\n{call}"
 
 
 def _function(i: int, tool: Any) -> Dict[str, Any]:

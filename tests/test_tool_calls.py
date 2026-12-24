@@ -41,7 +41,9 @@ CACHE = {"cache_level": "prefix", "max_cache_memory_gb": 0.5, "cache_first_messa
 
 # The second "Function call" example of RWKV-v7/RWKV7-G1x-templates.txt; FIRST: the prompt of its first turn
 OFFICIAL = "System: Tools:\n[\n{\"name\":\"find_free_slots\",\"description\":\"Find free calendar slots\",\"arguments\":{\"date\":{\"type\":\"string\"},\"duration_minutes\":{\"type\":\"integer\"},\"time_window\":{\"type\":\"string\"}}},\n{\"name\":\"create_calendar_event\",\"description\":\"Create a calendar event\",\"arguments\":{\"title\":{\"type\":\"string\"},\"start_time\":{\"type\":\"string\"},\"end_time\":{\"type\":\"string\"},\"attendees\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}\n]\nReturn only a JSON function call.\n\nUser: Schedule a 30-minute sync with Bob on 2026-05-08 afternoon.\n\nAssistant: ```json\n{\"name\":\"find_free_slots\",\"arguments\":{\"date\":\"2026-05-08\",\"duration_minutes\":30,\"time_window\":\"afternoon\"}}\n```\n\nUser: Function output:\n{\"free_slots\":[{\"start\":\"2026-05-08T15:00:00+09:00\",\"end\":\"2026-05-08T15:30:00+09:00\"}],\"bob_email\":\"bob@example.com\"}\n\nAssistant: ```json"  # noqa: E501
-FIRST = OFFICIAL[:OFFICIAL.index("```json") + len("```json")]
+OPEN = '```json\n{"name":"'
+FIRST = OFFICIAL[:OFFICIAL.index(OPEN) + len(OPEN)]
+SECOND = OFFICIAL[:-len("```json")] + OPEN      # the whole example ends with the beginning of the next call
 
 
 def tool(name, description=None, required=None, **properties):
@@ -87,9 +89,9 @@ def prompt(messages, tools=None, choice=None, tool_format="json"):
 # ---------------------------------------------------------------------------------------------- the prompt
 def test_the_official_json_example():
     assert prompt([ASK], [SLOTS, EVENT], "required") == FIRST
-    assert prompt([ASK, CALLED, RESULT], [SLOTS, EVENT], "required") == OFFICIAL
+    assert prompt([ASK, CALLED, RESULT], [SLOTS, EVENT], "required") == SECOND
     spaced = dict(CALLED, tool_calls=[call("find_free_slots", json.dumps(json.loads(ARGUMENTS), indent=1))])
-    assert prompt([ASK, spaced, RESULT], [SLOTS, EVENT], "required") == OFFICIAL
+    assert prompt([ASK, spaced, RESULT], [SLOTS, EVENT], "required") == SECOND
 
 
 def test_the_official_tags_example():
@@ -108,7 +110,7 @@ def test_the_official_tags_example():
         '<tool_response>\nweather:\n{"t":9}\n</tool_response>\n\nAssistant:')
     assert prompt(talk[:1], [WEATHER], "required", "tags") == (
         'System: Tools:\n[\n{"name":"weather","arguments":{"city":{"type":"string"}}}\n]\n'
-        "Return only a JSON function call.\n\nUser: Go\n\nAssistant: <tool_call>")
+        'Return only a JSON function call.\n\nUser: Go\n\nAssistant: <tool_call>\n{"name":"weather","arguments')
     assert "\nReturn only a JSON function call in <tool_call></tool_call> tags if a function is needed, otherwise " \
         "answer normally.\n\nUser: Go\n\nAssistant:" in prompt(talk[:1], [WEATHER], "auto", "tags")
 
@@ -124,6 +126,20 @@ def test_tool_lines():
     refers = tool("f", a={"$ref": "#/$defs/A"})
     refers["function"]["parameters"]["$defs"] = {"A": STRING}
     assert line(refers) == '{"name":"f","arguments":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"type":"string"}}}'
+
+
+@pytest.mark.parametrize("tool_format", ["json", "tags"])
+def test_the_beginning_of_a_forced_call(tool_format):
+    """Up to the function's name, and up to its arguments when there is only one: the reply cannot be words, or a call of
+    another function then. The model sees the tokens of a call that is written in one piece."""
+    def begun(*names):
+        return prepare_tools([ChatMessage(**ASK)], [tool(n, x=STRING) for n in names], "required", tool_format).opener
+    names = ("f", "get_weather", "browser_mouse_click_xy", "readFile", "mcp__files__read", "web-search", "gpt4", "查天气")
+    for name in names:
+        call = f'{TOOL_FORMATS[tool_format][0]}\n{{"name":"{name}","arguments":{{"x":"1"}}}}\n'
+        for opener in (begun(name), begun(name, "other")):
+            assert call.startswith(opener) and TOK.encode(" " + call)[:len(TOK.encode(" " + opener))] == TOK.encode(" " + opener)
+        assert begun(name).endswith(f'{{"name":"{name}","arguments') and begun(name, "other").endswith('{"name":"')
 
 
 def test_the_system_message_and_tool_choice():
@@ -142,7 +158,7 @@ def test_the_system_message_and_tool_choice():
         "System: You plan.\nBe short.\n\nSystem: In English." + turn
     assert prompt([ASK], tools, "none") == turn[2:]
     assert prompt([ASK], tools, named("time")) == \
-        "System: Tools:\n[\n" + lines[1] + "\n]\nReturn only a JSON function call." + turn + " ```json"
+        "System: Tools:\n[\n" + lines[1] + "\n]\nReturn only a JSON function call." + turn + ' ```json\n{"name":"time","arguments'
     names = [prepare_tools([ChatMessage(**ASK)], tools, c).names for c in ("auto", "required", named("time"), "none")]
     assert names == [["weather", "time"], ["weather", "time"], ["time"], []]
 
@@ -220,6 +236,7 @@ BAD = [   # what is wrong, the fields of the request
 # ---------------------------------------------------------------------------------------------- the reply
 OSLO = '{"name":"weather","arguments":{"city":"Oslo"}}'
 NOON = '{"name": "time", "arguments": {"zone": "```x``` </tool_call> {\\"a\\": [1]} \\u56fe"}}'
+REST = OSLO[OSLO.index("arguments") + len("arguments"):]   # what is left to write when only this function is offered
 W, T = ("weather", '{"city":"Oslo"}'), ("time", '{"zone":"```x``` </tool_call> {\\"a\\": [1]} 图"}')
 REPLIES = [   # reply, its text, its calls
     (f" ```json\n{OSLO}\n```", "", [W]),
@@ -395,7 +412,7 @@ def collect(client, model, messages, n=1, **kw):
 
 def test_a_forced_call_of_the_text_service(client, writes):
     """The official example over HTTP, and the turn after it, built from the reply and starting with its prompt."""
-    reply = f'\n{{"name":"find_free_slots","arguments":{ARGUMENTS}}}\n```'
+    reply = f'find_free_slots","arguments":{ARGUMENTS}}}\n```'
     for by_byte in (False, True):
         seen = writes("tiny", reply, reply, by_byte=by_byte)
         got, body = collect(client, "tiny", [ASK], tools=[SLOTS, EVENT], tool_choice="required")
@@ -408,7 +425,7 @@ def test_a_forced_call_of_the_text_service(client, writes):
     seen = writes("tiny", "\n{}")
     result = dict(RESULT, tool_call_id=message["tool_calls"][0]["id"], content=[text_part(RESULT["content"])])
     post(client, "tiny", [ASK, message, result], tools=[SLOTS, EVENT], tool_choice="required")
-    assert seen[0][0] == TOK.encode(OFFICIAL) and seen[0][0][:len(TOK.encode(FIRST))] == TOK.encode(FIRST)
+    assert seen[0][0] == TOK.encode(SECOND) and seen[0][0][:len(TOK.encode(FIRST))] == TOK.encode(FIRST)
 
 
 @pytest.mark.parametrize("model", ["tiny", "reader"])
@@ -460,10 +477,10 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
     the call and its result (a picture) in the conversation, starts from the state after this prompt."""
     runner = service("reader").runner
     look = [{"role": "user", "content": [text_part("Weather\n\nhere?"), image_part(IMG_A)]}]
-    fence = TOK.encode("```json")
+    fence = TOK.encode(OPEN + 'weather","arguments')
     turn = prepare_tools([ChatMessage(**m) for m in look], [WEATHER], "required", "json").messages
     keys = runner.render(turn, False, True, "last").keys + fence
-    seen = writes("reader", f"\n{OSLO}\n```", f"\n{OSLO}\n```")
+    seen = writes("reader", f"{REST}\n```", f"{REST}\n```")
     got, body = collect(client, "reader", look, tools=[WEATHER], tool_choice="required")
     assert got == [(None, None, [W], "tool_calls")]
     assert body["usage"]["prompt_tokens"] == runner.render(turn, False, True, "last").positions + len(fence)
@@ -479,7 +496,7 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
     lookup = service("reader").state_cache.lookup
     monkeypatch.setattr(service("reader").state_cache, "lookup", lambda k: hits.append(lookup(k)) or hits[-1])
     answer = post(client, "reader", talk, tools=[WEATHER], tool_choice=named("weather")).json()["choices"][0]
-    assert (answer["message"]["content"], answer["finish_reason"]) == ("```jsonRain.", "stop")   # not a call after all
+    assert (answer["message"]["content"], answer["finish_reason"]) == (OPEN + 'weather","argumentsRain.', "stop")   # not a call after all
     # the picture came after its question: the service says it again behind the result (test_vision_reader_ask_again.py)
     asked = prepare_tools(ask_again([ChatMessage(**m) for m in talk], TOK), [WEATHER], "required", "json").messages
     assert asked[-2].content[0].text == "Function output:\nRadar:" and len(asked[-2].content) == 2
@@ -493,15 +510,15 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
 def test_a_forced_call_after_the_thinking(client, writes, monkeypatch, parser, closes):
     """The prompt opens a think block: the call is opened when the block closes, whether the model does it, the budget
     is used up, or the model ends its turn inside the block. The script never writes the beginning of the call, and its
-    "</think>{" has the token ">{": the beginning goes between."""
-    assert TOK.idx2token[TOK.encode("</think>{")[2]] == b">{"
+    '</think>"' has the token '>"': the beginning goes between."""
+    assert REST.startswith('"') and TOK.idx2token[TOK.encode('</think>"')[2]] == b'>"'
     monkeypatch.setattr(service("reader"), "reasoning_parser", parser and ReasoningParserManager.get_parser(parser))
     thought = "It is raining"
     fields = {"tools": [WEATHER], "tool_choice": "required", "chat_template_kwargs": {"enable_thinking": True}}
     if closes == "budget":
         fields["thinking_budget"] = len(TOK.encode(thought))
     for tool_format, (_, end) in TOOL_FORMATS.items():
-        reply = thought + {"model": "</think>", "budget": "", "guard": "\n\n"}[closes] + f"{OSLO}\n{end}"
+        reply = thought + {"model": "</think>", "budget": "", "guard": "\n\n"}[closes] + f"{REST}\n{end}"
         seen = writes("reader", *[reply] * 4)
         got, _ = collect(client, "reader", [ASK], n=2, tool_format=tool_format, **fields)
         assert got == [(None, thought, [W], "tool_calls") if parser else
@@ -572,12 +589,12 @@ def test_a_request_without_tools_is_served_as_before(client, writes, monkeypatch
 # ---------------------------------------------------------------------------------------------- the setting
 def test_the_setting(client, writes, tmp_path, monkeypatch):
     request = {"tools": [WEATHER], "tool_choice": "required"}
-    fence, tag = TOK.encode(" ```json"), TOK.encode(" <tool_call>")
+    fence, tag = (TOK.encode(f' {begin}\n{{"name":"weather","arguments') for begin in ("```json", "<tool_call>"))
     for server, fields, end in (("json", {}, fence), ("json", {"tool_format": "tags"}, tag),
                                 ("json", {"extra_body": {"tool_format": "tags"}}, tag), ("tags", {}, tag),
                                 ("tags", {"tool_format": None}, tag), ("tags", {"tool_format": "json"}, fence)):
         monkeypatch.setattr(service("tiny"), "tool_format", server)
-        seen = writes("tiny", f"\n{OSLO}")
+        seen = writes("tiny", REST)
         got = post(client, "tiny", [ASK], **request, **fields).json()["choices"][0]
         assert seen[0][0][-len(end):] == end and got["finish_reason"] == "tool_calls", (server, fields)
 
