@@ -500,15 +500,15 @@ def create_app(
                     content=error.model_dump(),
                 )
 
-            # The result of a tool may be a list of text parts for any model.
-            if (any(isinstance(message.content, list)
-                    and not (message.role == "tool" and all(part.type == "text" for part in message.content))
+            # A message may be a list of text parts for any model.
+            if (any(isinstance(message.content, list) and any(part.type != "text" for part in message.content)
                     for message in request.messages)
                     and not getattr(chat_service, "supports_images", False)):
                 error = ErrorResponse(message="Select a vision model for image content",
                                       type="invalid_request_error")
                 return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content=error.model_dump())
             
+            model_manager.limit_reply(requested_model, request)
             result = await chat_service.create_chat_completion(request)
             
             if isinstance(result, ErrorResponse):
@@ -599,6 +599,7 @@ def create_app(
                     content=error.model_dump(),
                 )
             
+            model_manager.limit_reply(requested_model, request)
             result = await completion_service.create_completion(request)
             
             if isinstance(result, ErrorResponse):

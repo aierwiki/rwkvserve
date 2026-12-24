@@ -78,6 +78,11 @@ def extra_field(request, name: str) -> Optional[Any]:
     return None
 
 
+def plain_text(content):
+    """The content of a message for a text model: what a client sends as a list of text parts is one text."""
+    return "\n".join(part.text for part in content) if isinstance(content, list) else content
+
+
 class AsyncChatCompletionService(ServingEngine):
     """
     Async chat completion service with Continuous Batching,
@@ -110,7 +115,7 @@ class AsyncChatCompletionService(ServingEngine):
     def _messages_to_prompt(self, messages: List[ChatMessage]) -> str:
         """Convert a list of chat messages to a prompt string."""
         messages_dict = [
-            {"role": msg.role, "content": msg.content}
+            {"role": msg.role, "content": plain_text(msg.content)}
             for msg in messages
         ]
 
@@ -123,13 +128,13 @@ class AsyncChatCompletionService(ServingEngine):
         except Exception as e:
             print(f"Warning: apply_chat_template failed: {e}, using default format")
             prompt_parts = []
-            for msg in messages:
-                if msg.role == "system":
-                    prompt_parts.append(f"System: {msg.content}\n\n")
-                elif msg.role == "user":
-                    prompt_parts.append(f"User: {msg.content}\n\n")
-                elif msg.role == "assistant":
-                    prompt_parts.append(f"Assistant: {msg.content}\n\n")
+            for msg in messages_dict:
+                if msg["role"] == "system":
+                    prompt_parts.append(f"System: {msg['content']}\n\n")
+                elif msg["role"] == "user":
+                    prompt_parts.append(f"User: {msg['content']}\n\n")
+                elif msg["role"] == "assistant":
+                    prompt_parts.append(f"Assistant: {msg['content']}\n\n")
             prompt_parts.append("Assistant:")
             return "".join(prompt_parts)
 

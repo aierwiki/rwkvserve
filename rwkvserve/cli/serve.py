@@ -353,6 +353,18 @@ Use --pp N to split each model's layers across N GPUs in one process:
         help="Reasoning parser to use (default: deepseek_r1). Available: deepseek_r1, think",
     )
 
+    reply_group = parser.add_argument_group("Reply arguments")
+    reply_group.add_argument(
+        "--default-max-tokens",
+        type=int,
+        default=None,
+        metavar="N",
+        help="The most tokens of a reply when the request names no limit (max_tokens or max_completion_tokens absent or "
+             "null). Many clients name none and take a cut reply for a whole one: give a chat or coding agent's server "
+             "a few thousand. Default: 100 tokens for a limit left out; for a null one 1024 in a chat, 16 in a "
+             "completion. Also the YAML key default_max_tokens",
+    )
+
     tool_group = parser.add_argument_group("Tool calling arguments")
     tool_group.add_argument(
         "--tool-format",
@@ -707,6 +719,10 @@ Use --pp N to split each model's layers across N GPUs in one process:
         # a model file's tool and reader settings hold unless the flag is given
         if args.tool_format is not None:
             config.tool_format = args.tool_format
+        if args.default_max_tokens is not None:
+            if args.default_max_tokens < 1:
+                parser.error("--default-max-tokens must be at least 1")
+            config.default_max_tokens = args.default_max_tokens
         if args.reader_reread is not None:
             config.reader_reread = args.reader_reread
         if args.reader_reread_followup is not None:

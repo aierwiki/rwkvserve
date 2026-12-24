@@ -8,7 +8,7 @@ import time
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import (
-    BaseModel, ConfigDict, Field, SerializeAsAny, StrictFloat, StringConstraints, model_serializer,
+    BaseModel, ConfigDict, Field, SerializeAsAny, StrictFloat, StringConstraints, model_serializer, model_validator,
 )
 from typing_extensions import Annotated
 
@@ -145,6 +145,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
     response_format: Optional[ResponseFormat] = None
     tools: Optional[Any] = None        # checked by rwkvserve.api.tools, like tool_choice
     tool_choice: Optional[Any] = None
+    max_completion_tokens: Optional[int] = None   # the newer name of max_tokens; it holds when both are given
+
+    @model_validator(mode="after")
+    def _one_limit(self):
+        if self.max_completion_tokens is not None:
+            self.max_tokens = self.max_completion_tokens
+        return self
 
 
 class VisionChoiceRequest(BaseModel):

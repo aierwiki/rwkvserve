@@ -75,6 +75,10 @@ class ModelConfig:
     # are found in both.
     tool_format: str = "tags"
 
+    # The most tokens of a reply when the request names no limit of its own (max_tokens or max_completion_tokens absent
+    # or null). None: the protocol's defaults, 100 for a limit left out; a null one is 1024 in a chat, 16 in a completion.
+    default_max_tokens: Optional[int] = None
+
     # Vision reader checkpoints (rwkv7_vision_reader): the chat service's re-read layouts (rwkvserve.api.reader_chat),
     # which a request can override with its "reread" / "reread_followup" fields. reader_reread: an image-first
     # message reads its images again after its text, with the text (default on: readers trained with rwkvtune
@@ -95,6 +99,10 @@ class ModelConfig:
         from rwkvserve.api.tools import tool_format_setting
         from rwkvserve.inference.vision_reader import followup_setting
         self.tool_format = tool_format_setting(self.tool_format)
+        if self.default_max_tokens is not None and (isinstance(self.default_max_tokens, bool)
+                                                    or not isinstance(self.default_max_tokens, int)
+                                                    or self.default_max_tokens < 1):
+            raise ValueError(f"default_max_tokens must be a positive integer, not {self.default_max_tokens!r}")
         if not isinstance(self.reader_reread, bool):
             raise ValueError(f"reader_reread must be true or false, not {self.reader_reread!r}")
         self.reader_reread_followup = followup_setting(self.reader_reread_followup, "reader_reread_followup")
@@ -201,6 +209,7 @@ class ModelConfig:
             pp_layers=config_dict.get("pp_layers"),
             dp_worker_threads=config_dict.get("dp_worker_threads"),
             tool_format=config_dict.get("tool_format", "tags"),
+            default_max_tokens=config_dict.get("default_max_tokens"),
             reader_reread=config_dict.get("reader_reread", True),
             reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
             reader_max_images=config_dict.get("reader_max_images", 64),
@@ -597,6 +606,7 @@ class ModelManager:
             path: /path/to/model2
             device: cuda:1
             tool_format: json              # function calls in the prompt: tags / json (default tags)
+            default_max_tokens: 2048       # the length of a reply when the request names none (default 100)
           - name: reader
             path: /path/to/reader_export
             reader_reread_followup: last   # vision readers: off / last / all / a number of images (default last)
@@ -654,6 +664,13 @@ class ModelManager:
             return model.completion_service
         return None
     
+    def limit_reply(self, model_name: Optional[str], request) -> None:
+        """Give a chat or completion request without a limit of its own the model's (ModelConfig.default_max_tokens)."""
+        model = self.get_model(model_name)
+        limit = getattr(model.config, "default_max_tokens", None) if model else None
+        if limit is not None and ("max_tokens" not in request.model_fields_set or request.max_tokens is None):
+            request.max_tokens = limit
+
     def list_models(self) -> ModelList:
         """List all available models."""
         cards = []
