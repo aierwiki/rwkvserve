@@ -81,6 +81,11 @@ def reduction_order(device):
     return _orders[device]
 
 
+def build(device) -> bool:
+    """Builds or loads what a block with a state needs, ahead of its first use; whether blocks on ``device`` can be fused."""
+    return _ops() is not None and _wkv_ready(True) and reduction_order(device) is not None
+
+
 def _plain(module, kind) -> bool:
     """``module`` is exactly a ``kind`` and calling it runs its ``forward`` and nothing else: its weights will do."""
     return type(module) is kind and not (module._forward_hooks or module._forward_pre_hooks)

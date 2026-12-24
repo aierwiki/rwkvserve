@@ -93,6 +93,19 @@ class SequenceState:
         return False
 
 
+def build_kernels(model, device, dtype, head_size=64):
+    """Build (or load) the CUDA kernels that the requests to ``model`` run, when its scheduler is made: on a machine that has not
+    compiled them yet the first request waited for the compiler, a minute or two, longer than many clients wait. Nothing on
+    another device; a kernel that cannot be built has its fallback, as on first use."""
+    if device.type != "cuda":
+        return
+    from rwkvserve.models.rwkv7 import fused_block, operators
+    from rwkvserve.models.rwkv7.model import RWKV7Block
+    operators.load_wkv_operator("cuda", for_inference=True, head_size=head_size)
+    if dtype == torch.bfloat16 and any(isinstance(m, RWKV7Block) and fused_block.enabled(m) for m in model.modules()):
+        fused_block.build(device)
+
+
 class SchedulerCore:
     """
     Unified scheduler core.
@@ -242,6 +255,8 @@ class SchedulerCore:
         # Ban out-of-vocabulary tokens during sampling
         if hasattr(tokenizer, 'idx2token') and tokenizer.idx2token:
             TokenSampler._max_valid_token_id = max(tokenizer.idx2token.keys())
+
+        build_kernels(model, self.device, self.dtype, self.head_size)
 
         if cuda_graph:
             from rwkvserve.inference.cuda_graph import DecodeGraphs

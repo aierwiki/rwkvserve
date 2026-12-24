@@ -331,3 +331,31 @@ def test_the_scheduler_sets_it():
     assert all(b.fused_block is True for b in m.blocks)
     core(fused_block=False)
     assert all(b.fused_block is False for b in m.blocks)
+
+
+def test_kernels_are_built_with_the_scheduler(monkeypatch):
+    """What the first request would compile is compiled when the scheduler is made: only on a GPU, the fused block's only if it will run."""
+    from rwkvserve.inference import scheduler_core
+    from rwkvserve.models.rwkv7 import operators
+    built = []
+    monkeypatch.delenv('RWKVSERVE_FUSED_BLOCK', raising=False)
+    monkeypatch.setattr(operators, 'load_wkv_operator', lambda device, for_inference, head_size: built.append((device, for_inference, head_size)))
+    monkeypatch.setattr(fb, 'build', lambda device: built.append(device))
+    m, cuda, wkv = model(128, 2, 'cpu', torch.float32), torch.device('cuda'), ('cuda', True, 64)
+    scheduler_core.SchedulerCore(m, SimpleNamespace(idx2token={0: 0}), max_batch_size=2, fused_block=True)
+    assert built == []                                                      # the model is on the CPU
+    scheduler_core.build_kernels(m, cuda, torch.bfloat16)
+    assert built == [wkv, cuda]
+    scheduler_core.build_kernels(m, cuda, torch.float16)                    # fused blocks are for bf16
+    for b in m.blocks:
+        b.fused_block = False
+    scheduler_core.build_kernels(m, cuda, torch.bfloat16)
+    assert built == [wkv, cuda, wkv, wkv]
+
+
+@gpu
+def test_a_scheduler_on_a_gpu_has_its_kernels(monkeypatch):
+    from rwkvserve.inference.scheduler_core import SchedulerCore
+    monkeypatch.setattr(fb, '_wkv', {})
+    SchedulerCore(model(128, 2, 'cuda', torch.bfloat16), SimpleNamespace(idx2token={0: 0}), max_batch_size=2, fused_block=True)
+    assert fb._wkv == {True: True} and fb._orders[torch.device('cuda', 0)] is not None
