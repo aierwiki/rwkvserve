@@ -113,10 +113,11 @@ STOP = "\n\n"
 CHANGES_WITHIN = 4   # images of its size shown before it that an image is compared with (a reader with ``changes``)
 # The follow-up re-read as a setting (render's reread_followup, ModelConfig.reader_reread_followup, serve
 # --reader-reread-followup, a chat request's "reread_followup"): off, which earlier images a follow-up question
-# re-reads, or how many of the most recent distinct ones (``followup_setting``). "auto": as "last", unless the question
-# speaks of others
+# re-reads, or how many of the most recent distinct ones (``followup_setting``). "auto": the ones the question speaks
+# of; when it does not say, as "last", and with an image that came alone the one before it
 FOLLOWUP_SETTINGS = ("off", "last", "auto", "all")
 AUTO_IMAGES = 8      # "auto": the most of them read again for a question about several or earlier ones
+UNSAID_IMAGES = 2    # ... for a question that does not say which: the last and the one before ("Is it fixed now?")
 
 
 def followup_setting(value, name: str = "reread_followup"):
@@ -330,12 +331,14 @@ class ReaderRunner:
         question-first message that brings those images after its text (the module docstring's follow-up re-read): the
         images of the most recent user message that had images ("last"), the N most recent distinct ones (a number) or
         every distinct one ("all"), in order of first appearance; "auto": the ones the question names by number ("in the
-        second screenshot"), the ``AUTO_IMAGES`` most recent when it speaks of several or of earlier ones, else as "last"
-        (``image_mentions``; a question that does not say goes on with what the ones before it spoke of, back to the last
-        message with images). A follow-up question that has been answered stands in the conversation as the text it was:
-        every image is in the prompt where it was sent, and once more with the question that is being asked. (Until 2026-12-24 every follow-up of a conversation kept its re-readings: they
-        used up ``max_images``, after some 60 questions nothing was read again without a word about it, and the model
-        saw one image read with many questions; training knows one.) The re-readings count toward ``max_images`` after
+        second screenshot"), the ``AUTO_IMAGES`` most recent when it speaks of several or of earlier ones, else as "last";
+        when it does not say which and that is one image, the one before it too ("Is it fixed now?"), but not when the
+        message is only what a function returned (``image_mentions``; a question that does not say goes on with what the
+        ones before it spoke of, back to the last message with images). A follow-up question that has been answered
+        stands in the conversation as the text it was: every image is in the prompt where it was sent, and once more
+        with the question that is being asked. (Until 2026-12-24 every follow-up of a conversation kept its
+        re-readings: they used up ``max_images``, after some 60 questions nothing was read again without a word about
+        it, and the model saw one image read with many questions; training knows one.) The re-readings count toward ``max_images`` after
         the images of the conversation: the most recent ones that fit are read again, and when none fits the message is
         text, as without the option, so a follow-up question never fails because of the limit. ``Rendered.lasting``
         says where the part that the conversation's next prompt repeats ends. With a recipe's image numbers the images
@@ -467,7 +470,8 @@ class ReaderRunner:
         "auto": what the question says, the last of ``texts`` (the user's messages since the latest images). A number means
         the same whether one counts the conversation's images or a message's when every message had one or only one
         message had any; otherwise, and for a number there is no image for, the most recent ones are read, as for a
-        question about several."""
+        question about several (``AUTO_IMAGES``, or all of the last message that had images). A question that does not
+        say: as "last", and with an image that came alone the one before it (``UNSAID_IMAGES``)."""
         from rwkvtune.vision.reader.model import image_places
 
         from rwkvserve.inference.image_mentions import LATEST, spoken_of
@@ -479,7 +483,11 @@ class ReaderRunner:
             if isinstance(named, list) and named[-1] <= len(every) and (len(shown) == 1 or max(map(len, shown)) == 1):
                 some = {every[k - 1]: image_places(len(every))[k - 1] for k in named[-room:]} if room > 0 else {}
                 return list(some), list(some.values()) if len(some) > 1 else [""] * len(some)
-            mode = "last" if named == LATEST else AUTO_IMAGES
+            here = len(set(shown[-1]))
+            if named is None:
+                mode = "last" if here >= UNSAID_IMAGES else UNSAID_IMAGES
+            else:
+                mode = "last" if named == LATEST else max(AUTO_IMAGES, here)
         if mode == "last":
             urls = shown[-1]
         most = room if isinstance(mode, str) else min(mode, room)

@@ -124,15 +124,16 @@ def test_defaults_reread_followups_and_image_first_messages(rand):
         assert usage(body2) == on.positions > off.positions
         assert cached(on.keys) and not cached(off.keys)
 
-        # the latest user message with images only (IMG_C), not every earlier one, unless the question speaks of them
+        # "Which of the two has more red?": the question does not say that it is about images, or which: the latest and
+        # the one before it are read
         body3 = chat(client, TWO_IMAGE_TURNS)
-        last, every = rendered(runner, TWO_IMAGE_TURNS, reread_followup="last"), \
-            rendered(runner, TWO_IMAGE_TURNS, reread_followup="all")
-        assert usage(body3) == last.positions < every.positions and cached(last.keys)
-        assert kept(on.keys[:on.lasting]) and kept(last.keys[:last.lasting]) and not cached(on.keys[:on.lasting])
+        last, both = rendered(runner, TWO_IMAGE_TURNS, reread_followup="last"), \
+            rendered(runner, TWO_IMAGE_TURNS, reread_followup=2)
+        assert usage(body3) == both.positions > last.positions and cached(both.keys) and not cached(last.keys)
+        assert kept(on.keys[:on.lasting]) and kept(both.keys[:both.lasting]) and not cached(on.keys[:on.lasting])
     # the follow-up started from the cached state of turn 1 (its new messages only); a prompt that re-reads earlier images is
     # prefilled in two parts: what the next prompt starts with, and the question with the images
-    assert calls == [0, len(twice.keys), on.lasting, 0, last.lasting]
+    assert calls == [0, len(twice.keys), on.lasting, 0, both.lasting]
 
 
 # ---------------------------------------------------------------------------------------------- request fields
@@ -146,6 +147,7 @@ def test_request_fields_override_the_default_settings(rand):
         ({"reread_followup": "last"}, turn2, (True, "last")),
         ({"reread_followup": True}, turn2, (True, "last")),      # "auto": the only image
         ({"reread_followup": True}, BOTH, (True, "all")),
+        ({}, TWO_IMAGE_TURNS, (True, 2)),
         ({}, BOTH, (True, "all")),
         ({"reread_followup": "last"}, BOTH, (True, "last")),
         ({"reread_followup": None}, turn2, (True, "last")),     # null: the server's setting

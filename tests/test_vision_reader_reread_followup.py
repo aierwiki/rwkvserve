@@ -208,24 +208,29 @@ def test_auto_reads_the_images_the_question_speaks_of(readers):
     shown = lambda conv: sum(p.type != "text" for m in conv if isinstance(m.content, list) for p in m.content)   # noqa: E731
     every = [(u, f"[Image {i} of 3]") for i, u in enumerate((IMG_A, IMG_B, IMG_C), 1)]
     last, first, second = [(IMG_C, "")], [(IMG_A, "")], [(IMG_B, "")]
-    for q, want in (("And the total?", last), ("In the second image, what is the total?", second), ("第一张图的标题是什么", first),
+    for q, want in (("And the total?", every[1:]), ("现在修好了吗？", every[1:]), ("And in the current screenshot?", last), ("In the second image, what is the total?", second), ("第一张图的标题是什么", first),
                     ("Compare the first and the third screenshot.", [every[0], every[2]]), ("Which image is the largest?", every),
                     ("What changed since the first screenshot?", every), ("In image 7, who is it?", every), ("最后一张图呢？", last)):
         assert again(three, q)[0] == want, q
     # as the named setting, token by token
     ask = lambda q: three + [msg("user", q)]   # noqa: E731
-    assert again(three, "And the total?")[1] == runner.render(ask("And the total?"), reread_followup="last")
+    assert again(three, "And the total?")[1] == runner.render(ask("And the total?"), reread_followup=2)
     assert again(three, "Which image is the largest?")[1] == runner.render(ask("Which image is the largest?"), reread_followup="all")
     assert runner.render(ask("Why?"), reread_followup=True) == runner.render(ask("Why?"), reread_followup="auto")
 
     # the conversation stays with the image it speaks of, until a new one comes or it says otherwise
     assert again(three, "In the first image, what is the total?", "And the tax?")[0] == first
     assert again(three, "In the first image, what is the total?", "And in the last image?", "And the tax?")[0] == last
-    assert again(three[:2] + turn("Is it the first image?", IMG_B), "And the tax?")[0] == second
+    assert again(three[:2] + turn("Is it the first image?", IMG_B), "And the tax?")[0] == [(IMG_A, "[Image 1 of 2]"), (IMG_B, "[Image 2 of 2]")]
     # the results of functions are not the user's words
     called = "<tool_response>\nimage 2 of 3\n</tool_response>"
     assert again(three, called)[0] == last and again(three, "Find the code of the first screenshot.", called)[0] == first
 
+    # a question that does not say, after a message of several images: those, however many; the one before only next to one
+    many = turn("Q1", IMG_A) + turn("Q2", *(data_url(32, 32, 70 + i) for i in range(10)))
+    assert len(again(many, "And the total?")[0]) == len(again(many, "Compare all images.")[0]) == 10
+    pair = turn("Q1", IMG_A) + turn("Q2", IMG_B, IMG_C)
+    assert again(pair, "And the total?")[0] == [(IMG_B, "[Image 1 of 2]"), (IMG_C, "[Image 2 of 2]")]
     # several images in one message: its numbers; several messages of several images: "the second" may be either
     one, two = turn("Q1", IMG_A, IMG_B, IMG_C), turn("Q1", IMG_A) + turn("Q2", IMG_B, IMG_C)
     assert again(one, "And the total?")[0] == every and again(one, "In the second image: the total?")[0] == second

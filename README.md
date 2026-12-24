@@ -322,7 +322,7 @@ Re-reading images (prompt layouts of the reader chat; server settings, overridab
 
 | Option | Default | What it does |
 |--------|---------|--------------|
-| Follow-up re-read: `--reader-reread-followup {off,last,auto,all,N}`, YAML `reader_reread_followup`, request `"reread_followup"` | `auto` (on) | The question being asked, when it comes without an image of its own, re-reads the conversation's images *with that question*, laid out like a question-first message: the images of the latest user message that had images (`last`), the N most recent distinct images (a number), every distinct earlier image (`all`), or none (`off`: the turn is plain text). `auto`: what the question says, in English or Chinese: the images it names by number ("in the second screenshot", "第三张图"), the 8 most recent when it speaks of several or of earlier ones ("which screenshot", "compare both images"), else as `last`; a question that does not say goes on with what the one before it was about. Follow-up questions that have been answered are plain text, so a conversation of any length keeps its images where they were sent and re-reads them only for the question at hand. |
+| Follow-up re-read: `--reader-reread-followup {off,last,auto,all,N}`, YAML `reader_reread_followup`, request `"reread_followup"` | `auto` (on) | The question being asked, when it comes without an image of its own, re-reads the conversation's images *with that question*, laid out like a question-first message: the images of the latest user message that had images (`last`), the N most recent distinct images (a number), every distinct earlier image (`all`), or none (`off`: the turn is plain text). `auto`: what the question says, in English or Chinese: the images it names by number ("in the second screenshot", "第三张图"), the 8 most recent when it speaks of several or of earlier ones ("which screenshot", "compare both images"), as `last` when it speaks of the latest or is only what a function returned. A question that does not say goes on with what the one before it was about; when none has said, it reads the images of the last message that had some and, next to an image that came alone, the one before it ("Is it fixed now?", "Which of the two is newer?"). Follow-up questions that have been answered are plain text, so a conversation of any length keeps its images where they were sent and re-reads them only for the question at hand. |
 | The question said again: `--reader-ask-again N`, YAML `reader_ask_again`, request `"ask_again"` | 256 | Images that come after the question they are for (the screenshot a function returns; a picture sent after "please send me the image") get that question said again with them, laid out like a question-first message; a question of more than N tokens with its beginning and end (`0`: never). A turn with a text of the user's own is left alone. |
 | Same-message re-read: `--reader-reread` / `--no-reader-reread`, YAML `reader_reread`, request `"reread"` | on | A user message whose images come before its text reads them blind, then the text, then the same images again, this time with the text (`false`: read them once). |
 
@@ -371,9 +371,9 @@ Tool calls:
 Vision reader (rwkv7_vision_reader):
   --reader-reread-followup {off,last,auto,all,N}
                               A later question without images re-reads the conversation's images with it
-                              (default auto: the ones it speaks of, else as last, the latest user message's
-                              images; N: the N most recent ones; all: every distinct one); a request's
-                              "reread_followup" overrides it
+                              (default auto: the ones it speaks of; when it does not say, as last, the latest
+                              user message's images, and the one before an image that came alone; N: the N most
+                              recent ones; all: every distinct one); a request's "reread_followup" overrides it
   --reader-reread / --no-reader-reread
                               An image-first message reads its images again after its text (default on:
                               trained readers gain, ~1.9k more positions per 1344x1344 image; --no-reader-reread

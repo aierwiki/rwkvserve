@@ -79,7 +79,12 @@ def mentions(text: str) -> Union[List[int], str, None]:
     return numbers or (LATEST if latest else None)
 
 
-def spoken_of(texts: Sequence[str]) -> Union[List[int], str]:
+def spoken_of(texts: Sequence[str]) -> Union[List[int], str, None]:
     """``mentions`` of the latest of these user messages (oldest first) that says which images it is about: "And the
-    tax?" after "In the first screenshot, what is the total?" is about the first one too. ``LATEST`` when none does."""
-    return next((m for m in map(mentions, reversed(texts)) if m is not None), LATEST)
+    tax?" after "In the first screenshot, what is the total?" is about the first one too. None when none does, but
+    ``LATEST`` when the last of them is only what a function returned: an agent goes on from the screen as it is."""
+    named = next((m for m in map(mentions, reversed(texts)) if m is not None), None)
+    last = texts[-1].lower() if texts else ""
+    if named is None and _RESULT.search(last) and not _RESULT.sub("", last).strip():
+        return LATEST
+    return named

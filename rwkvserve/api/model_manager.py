@@ -84,8 +84,8 @@ class ModelConfig:
     # message reads its images again after its text, with the text (default on: readers trained with rwkvtune
     # --reread-frac gain from it). reader_reread_followup: a later question without images of its own re-reads the
     # conversation's images with that question: "last" (the latest user message with images), "auto" (those the question
-    # speaks of, else as "last"), a number (the most recent distinct ones), "all" (every distinct one) or "off". Other
-    # models ignore both.
+    # speaks of; when it does not say, as "last", and with an image that came alone the one before it), a number (the
+    # most recent distinct ones), "all" (every distinct one) or "off". Other models ignore both.
     reader_reread: bool = True
     reader_reread_followup: Union[str, int] = "auto"
     # Images that come after the question they are for (the screenshot a function returns) get it said again with them, at most

@@ -68,7 +68,11 @@ def test_results_of_functions_and_long_texts():
 
 
 def test_a_conversation_stays_with_the_image_it_speaks_of():
-    assert spoken_of([]) == spoken_of(["And the tax?", ""]) == LATEST
+    assert spoken_of([]) is spoken_of(["And the tax?", ""]) is spoken_of(["And the tax?"]) is None
     assert spoken_of(["In the first screenshot, what is the total?", "And the tax?", "Is it in euros?"]) == [1]
     assert spoken_of(["In the first screenshot, what is the total?", "And in the last screenshot?", "And the tax?"]) == LATEST
     assert spoken_of(["第一张图的合计是多少？", "第二张图呢？"]) == [2]
+    # what a function returned is no question: the agent goes on from the screen as it is, or with what it was asked about
+    result = "<tool_response>\n3 files\n</tool_response>"
+    assert spoken_of(["Fix the test.", result]) == LATEST and spoken_of([result + "\nAnd now?"]) is None
+    assert spoken_of(["Fix the error of the first screenshot.", result]) == [1]

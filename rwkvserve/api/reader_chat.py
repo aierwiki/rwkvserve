@@ -21,9 +21,13 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
   user message that had images ("last"), the N most recent distinct ones (a number N), every distinct one ("all"), or
   none ("off": the turn is plain text). "auto": the images the question names by number ("in the second screenshot",
   "第三张图"), the 8 most recent when it speaks of several or of earlier ones ("which screenshot", "compare both images",
-  "the previous picture"), else as "last" (rwkvserve.inference.image_mentions; English and Chinese). Three images in
-  three turns, then a question that names one of them (240 conversations, 1.5B reader): 62.1 right with "auto", 60.8 with
-  "all", 29.6 with "last", which reads another image; 67.9 when the question comes with its image in a new conversation.
+  "the previous picture") (rwkvserve.inference.image_mentions; English and Chinese). When it does not say, as "last", and
+  with an image that came alone the one before it too ("Is it fixed now?"); after a function's result as "last".
+  Three images in three turns, then a question that names one of them (240 conversations, 1.5B reader): 67.1 right with
+  "auto", 64.6 with "all", 30.0 with "last", which reads another image; 67.1 when the question comes with its image in a
+  new conversation. Five images in five turns, then a question that does not say which (194 conversations): when it is
+  about the last one, 64.7 right with "last", 61.4 with the last two, 57.7 with three; when it is about the one before,
+  17.0, 51.0 and 47.4.
   Follow-up questions that have been answered are plain text.
   This is the agent case: a screenshot shared as context, the question a few turns later. The reader has only seen
   the image with the first turn's text (or blind); re-reading it with the actual question recovers what a
