@@ -87,6 +87,9 @@ class ModelConfig:
     # recent distinct ones), "all" (every distinct one) or "off". Other models ignore both.
     reader_reread: bool = True
     reader_reread_followup: Union[str, int] = "last"
+    # Images that come after the question they are for (the screenshot a function returns) get it said again with them, at most
+    # this many tokens of it; 0: never. A request's "ask_again" overrides it.
+    reader_ask_again: int = 256
     # The image readings a conversation may have (its images, and the follow-up and same-message re-reads); a request
     # above it gets a 400 that says so. The RWKV state has a fixed size and earlier turns come from the State Cache,
     # and a prefill puts at most ReaderRunner.batch_images images through the tower at once, so a long conversation
@@ -106,6 +109,8 @@ class ModelConfig:
         if not isinstance(self.reader_reread, bool):
             raise ValueError(f"reader_reread must be true or false, not {self.reader_reread!r}")
         self.reader_reread_followup = followup_setting(self.reader_reread_followup, "reader_reread_followup")
+        if isinstance(self.reader_ask_again, bool) or not isinstance(self.reader_ask_again, int) or self.reader_ask_again < 0:
+            raise ValueError(f"reader_ask_again must be a number of tokens (0: never), not {self.reader_ask_again!r}")
         if isinstance(self.reader_max_images, bool) or not isinstance(self.reader_max_images, int) \
                 or self.reader_max_images < 1:
             raise ValueError(f"reader_max_images must be a positive integer, not {self.reader_max_images!r}")
@@ -212,6 +217,7 @@ class ModelConfig:
             default_max_tokens=config_dict.get("default_max_tokens"),
             reader_reread=config_dict.get("reader_reread", True),
             reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
+            reader_ask_again=config_dict.get("reader_ask_again", 256),
             reader_max_images=config_dict.get("reader_max_images", 64),
         )
 
@@ -335,11 +341,13 @@ class ModelManager:
             runner.max_images = config.reader_max_images
         config = config or ModelConfig(name=name, path="", device=str(runner.device), max_batch_size=32)
         print(f"Vision reader re-read: follow-up {config.reader_reread_followup}, "
-              f"same message {'on' if config.reader_reread else 'off'} (requests may override); "
+              f"same message {'on' if config.reader_reread else 'off'}; a question before its image said again: "
+              f"{f'up to {config.reader_ask_again} tokens' if config.reader_ask_again else 'off'} (requests may override); "
               f"up to {runner.max_images} image readings a conversation")
         loaded = self._build_engine_services(config, runner.model, runner.tokenizer, ReaderChatService,
                                              runner=runner, reread=config.reader_reread,
-                                             reread_followup=config.reader_reread_followup)
+                                             reread_followup=config.reader_reread_followup,
+                                             ask_again=config.reader_ask_again)
         self._register(loaded)
         return loaded
 
@@ -610,6 +618,7 @@ class ModelManager:
           - name: reader
             path: /path/to/reader_export
             reader_reread_followup: last   # vision readers: off / last / all / a number of images (default last)
+            reader_ask_again: 256          # vision readers: a question said again with images that come after it, tokens (0: never)
             reader_reread: true            # vision readers (default true; false: read image-first once)
             reader_max_images: 64          # vision readers: image readings per conversation (default 64)
 

@@ -26,6 +26,7 @@ from rwkvserve.api.api_server import RequestLogger, create_app
 from rwkvserve.api.dp_serving_chat import _response
 from rwkvserve.api.model_manager import ModelConfig, ModelManager
 from rwkvserve.api.protocol import ChatCompletionResponse, ChatMessage
+from rwkvserve.api.reader_chat import ask_again
 from rwkvserve.api.tools import CALL_IF_NEEDED, TOOL_FORMATS, ToolCallParser, prepare_tools
 from rwkvserve.engine.core import RWKVEngine
 from rwkvserve.engine.data_parallel import DataParallelEngine
@@ -479,8 +480,10 @@ def test_forced_calls_of_the_vision_service(client, writes, monkeypatch):
     monkeypatch.setattr(service("reader").state_cache, "lookup", lambda k: hits.append(lookup(k)) or hits[-1])
     answer = post(client, "reader", talk, tools=[WEATHER], tool_choice=named("weather")).json()["choices"][0]
     assert (answer["message"]["content"], answer["finish_reason"]) == ("```jsonRain.", "stop")   # not a call after all
-    asked = prepare_tools([ChatMessage(**m) for m in talk], [WEATHER], "required", "json").messages
-    assert asked[-1].content[0].text == "Function output:\nRadar:" and len(asked[-1].content) == 2
+    # the picture came after its question: the service says it again behind the result (test_vision_reader_ask_again.py)
+    asked = prepare_tools(ask_again([ChatMessage(**m) for m in talk], TOK), [WEATHER], "required", "json").messages
+    assert asked[-2].content[0].text == "Function output:\nRadar:" and len(asked[-2].content) == 2
+    assert asked[-1].content[0].text == "Weather\nhere?"
     assert seen[0][2]["cache_key"] == runner.render(asked, False, True, "last").keys + fence
     assert seen[0][2]["cache_key"][:len(keys)] == keys and hits[0][0] == len(keys)
 

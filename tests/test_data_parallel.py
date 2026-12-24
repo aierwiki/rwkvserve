@@ -930,7 +930,7 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
     assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "last"}] * 2
 
     config = reader_config(reader_dir, GPUS)
-    config.reader_reread, config.reader_reread_followup, config.tool_format = False, "off", "json"
+    config.reader_reread, config.reader_reread_followup, config.tool_format, config.reader_ask_again = False, "off", "json", 0
     dp = load(config, "dp_helpers:reader_worker")
     try:
         run(aloop, dp.chat_service.ensure_started())
@@ -949,6 +949,11 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
             got.append(response.usage.prompt_tokens)
             want.append(runner.render([ChatMessage(**m) for m in conv], **kw).positions)
         assert got == want and len(set(want)) == 3
+        late = [{"role": "user", "content": "What colour are they?"}, {"role": "assistant", "content": "Send me the picture."},
+                {"role": "user", "content": [READER_CASES["image first"][0]["content"][0]]}]   # the question said again
+        got = [run(aloop, dp.chat_service.create_chat_completion(ChatCompletionRequest(
+            **reader_body(late, max_tokens=4, **fields)))).usage.prompt_tokens for fields in ({}, {"ask_again": 0}, {"ask_again": 64})]
+        assert got[0] == got[1] < got[2]
         response = run(aloop, dp.chat_service.create_chat_completion(
             ChatCompletionRequest(**reader_body(conv, reread_followup="both"))))
         assert isinstance(response, ErrorResponse) and "reread_followup" in response.message

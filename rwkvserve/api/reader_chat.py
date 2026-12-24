@@ -39,11 +39,20 @@ Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkv
   Cost: one more reader pass per image of an image-first message and the image's positions in the sequence
   again (~1.9k for a 1344x1344 image). "reread": false (``--no-reader-reread``, YAML reader_reread: false) reads the
   images once, as before.
-Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup (YAML keys of the
-same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all,N}``), also in every data-parallel
-worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
+The question said again (``ask_again``), ON by default: images that come without a word of the user's, after the question
+they are for (the screenshot a function returns; a picture sent after "please send me the image"), are laid out as if the
+latest question came with them: before and after the images, like every question-first message. Without it a model reads
+the question, then some two thousand image positions, and has to answer from what it still holds of the question: a 1.5B
+reader trained on that order (rwkvtune --later) named what it saw, but took an option of a multiple-choice question at
+random. The messages of the request stay as they are, the prompt has the question's tokens twice more per such message (a long
+one shortened to its beginning and end). Every such message of the conversation gets the question before it, not only the
+last one, so the next turn's prompt goes on from this one's and the State Cache serves it.
+Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup / reader_ask_again (YAML
+keys of the same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all,N}`` /
+``--reader-ask-again N``), also in every data-parallel worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
 ``"reread": true|false`` and ``"reread_followup": "off"|"last"|"all"|N`` (or true = "last" / false = "off"); null or
-absent: the server's. Any other value is rejected (HTTP 400).
+absent: the server's. ``"ask_again"``: the most tokens of a question said again (0 or false: never; true: the
+server's number). Any other value is rejected (HTTP 400).
 Strip order: the readings these layouts add are laid out as the reader was trained (the recipe's ``reread_strip``,
 columns per vertical strip; 0: row by row). A request's ``"reread_strip": W`` overrides it (a non-negative integer; for
 trying widths on a checkpoint trained without one).
@@ -52,10 +61,14 @@ trying widths on a checkpoint trained without one).
 import asyncio
 import dataclasses
 import functools
-from typing import Tuple, Union
+import itertools
+from typing import List, Sequence, Tuple, Union
 
 from rwkvserve.api.async_serving_chat import AsyncChatCompletionService, PreparedPrompt, extra_field
+from rwkvserve.api.protocol import ChatMessage, TextPart
 from rwkvserve.inference.vision_reader import STOP, followup_setting, strip_setting
+
+ASK_AGAIN = 256   # tokens: a question that is said again behind images that came after it is shortened to this
 
 
 def wants_thinking(request) -> bool:
@@ -83,6 +96,43 @@ def reread_options(request, reread: bool = True,
     return reread, reread_followup
 
 
+def ask_again_setting(value, name: str = "ask_again") -> int:
+    """The most tokens of a question that is said again (0: never), or ValueError."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a number of tokens (0: never), not {value!r}")
+    return value
+
+
+def ask_again(messages: Sequence[ChatMessage], tokenizer, most: int = ASK_AGAIN) -> List[ChatMessage]:
+    """The conversation in which images that come without a word of the user's have the question they are for with them:
+    the latest text of a user message before them (the module docstring). Messages between two replies are one turn (the
+    results of several functions, a user message after them); a turn with images and no text of the user's gets the
+    question as a user message, before the user's own images, after the results of functions. A question longer than
+    ``most`` tokens is said with its beginning and its end, half of that each. Everything else is left alone: a turn
+    with a text of the user's, images nobody asked anything about, a conversation without images."""
+    out, question = [], ""
+    for mine, turn in itertools.groupby(messages, lambda m: m.role in ("user", "tool")):
+        turn = list(turn)
+        if mine and most:
+            said = [t for m in turn if m.role == "user" for t in [_text(m.content)] if t]
+            if said:
+                question = "\n".join(said)
+            elif question and any(isinstance(m.content, list) and any(p.type != "text" for p in m.content) for m in turn):
+                ids = tokenizer.encode(question)
+                text = question if len(ids) <= most else (tokenizer.decode(ids[:most // 2]).strip() + " ... "
+                                                          + tokenizer.decode(ids[-(most // 2):]).strip())
+                at = next((i for i, m in enumerate(turn) if m.role == "user"), len(turn))
+                turn.insert(at, ChatMessage(role="user", content=[TextPart(type="text", text=text)]))
+        out += turn
+    return out
+
+
+def _text(content) -> str:
+    if not isinstance(content, list):
+        return (content or "").strip()
+    return "\n".join(p.text.strip() for p in content if p.type == "text" and p.text.strip())
+
+
 def strip_option(request) -> dict:
     """``ReaderRunner.render``'s reread_strip as the request sets it ("reread_strip": columns per strip), else {}: the
     recipe's. ValueError (HTTP 400) for a value that is not a non-negative integer."""
@@ -93,15 +143,23 @@ def strip_option(request) -> dict:
 class ReaderChatService(AsyncChatCompletionService):
     supports_images = True
 
-    def __init__(self, engine, runner, *args, reread: bool = True, reread_followup="last", **kwargs):
-        """reread / reread_followup: the server settings of the re-read layouts (module docstring); a request's own
-        fields override them."""
+    def __init__(self, engine, runner, *args, reread: bool = True, reread_followup="last", ask_again: int = ASK_AGAIN,
+                 **kwargs):
+        """reread / reread_followup / ask_again: the server settings of the layouts in the module docstring; a request's
+        own fields override them."""
         if not isinstance(reread, bool):
             raise ValueError(f"reread must be True or False, not {reread!r}")
         self.reread = reread
         self.reread_followup = followup_setting(reread_followup)
+        self.ask_again = ask_again_setting(ask_again)
         super().__init__(engine, *args, **kwargs)
         self.runner = runner
+
+    def _conversation(self, request):
+        value = extra_field(request, "ask_again")
+        most = self.ask_again if value is None or value is True else 0 if value is False else ask_again_setting(value)
+        messages = ask_again(request.messages, self.tokenizer, most)
+        return request if len(messages) == len(request.messages) else request.model_copy(update={"messages": messages})
 
     async def _prepare_prompt(self, request) -> PreparedPrompt:
         think = wants_thinking(request)

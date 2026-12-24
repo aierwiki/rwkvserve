@@ -160,6 +160,11 @@ class AsyncChatCompletionService(ServingEngine):
         then = self.tokenizer.encode("\n" + prepared.opener) if prepared.opener else ()
         return lambda: ThinkGuard(self._think_tokens[key], budget, then)
 
+    def _conversation(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
+        """The request as it is answered: a service may add to its messages here, while their roles still say who
+        spoke (``_tools`` turns the results of functions into user messages)."""
+        return request
+
     def _tools(self, request: ChatCompletionRequest) -> Optional[ToolPrompt]:
         """The request's tools, calls and results as prompt text; None: it has nothing to do with tools."""
         if not uses_tools(request):
@@ -236,6 +241,7 @@ class AsyncChatCompletionService(ServingEngine):
             )
 
         try:
+            request = self._conversation(request)
             tools = self._tools(request)
             if tools is not None:
                 request = request.model_copy(update={"messages": tools.messages})

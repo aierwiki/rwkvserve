@@ -410,6 +410,15 @@ Use --pp N to split each model's layers across N GPUs in one process:
              "prefill puts at most 16 images through the tower at once: a long conversation costs prefill time, not "
              "memory. Also the YAML key reader_max_images",
     )
+    reader_group.add_argument(
+        "--reader-ask-again",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Images that come after the question they are for (the screenshot a function returns, a picture sent after "
+             "\"please send it\") get that question said again with them, at most N tokens of it (default 256; 0: never). A "
+             "request's \"ask_again\" overrides it. Also the YAML key reader_ask_again",
+    )
 
     runtime_group = parser.add_argument_group("Runtime arguments")
     runtime_group.add_argument(
@@ -731,6 +740,10 @@ Use --pp N to split each model's layers across N GPUs in one process:
             if args.reader_max_images < 1:
                 parser.error("--reader-max-images must be at least 1")
             config.reader_max_images = args.reader_max_images
+        if args.reader_ask_again is not None:
+            if args.reader_ask_again < 0:
+                parser.error("--reader-ask-again must be at least 0")
+            config.reader_ask_again = args.reader_ask_again
 
     api_keys = args.api_keys or []
     log_requests = args.log_requests
