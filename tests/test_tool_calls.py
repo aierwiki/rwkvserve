@@ -583,7 +583,7 @@ def test_a_request_without_tools_is_served_as_before(client, writes, monkeypatch
             for prompt_ids, params, kw in seen:
                 assert list(prompt_ids) == ids and set(kw) == {"output_queue"}
                 assert params == {"max_tokens": 100, "temperature": 1.0, "top_p": 0.95, "top_k": 100,
-                                  "logit_bias": None, "enforcer": None, **stops}
+                                  "logit_bias": None, "enforcer": None, "repetition_detection": None, **stops}
 
 
 # ---------------------------------------------------------------------------------------------- the call guard

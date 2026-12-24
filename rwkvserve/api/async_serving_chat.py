@@ -5,7 +5,7 @@ Uses RWKVEngine for Continuous Batching, supporting:
 - n>1: Generate multiple candidate replies simultaneously
 - Streaming: byte-safe text deltas (multi-byte characters never split)
 - n>1 + streaming: Parallel sequences streamed by index
-- Stop strings removed from the output, finish_reason "stop" / "length"
+- Stop strings removed from the output, finish_reason "stop" / "length" / "repetition"
 - State Cache: Accelerate similar requests
 - response_format: JSON Schema structured output constraints
 - thinking: a reply whose prompt opens a think block always gets an answer, "thinking_budget" limits the thinking
@@ -34,7 +34,7 @@ from rwkvserve.api.protocol import (
     ToolCallDeltaMessage,
     UsageInfo,
 )
-from rwkvserve.api.serving_engine import ServingEngine
+from rwkvserve.api.serving_engine import ServingEngine, extra_field
 from rwkvserve.api.tools import (
     TOOL_FORMATS,
     ToolCallParser,
@@ -88,15 +88,6 @@ class PreparedPrompt:
     def begun(self) -> str:
         """The part of the reply that is in the prompt."""
         return "" if self.reasoning_prefix else self.opener
-
-
-def extra_field(request, name: str) -> Optional[Any]:
-    """A field the request carries beyond the OpenAI ones: at the top level of the body (``model_extra``), else in
-    ``extra_body``; None when absent or null."""
-    for source in (request.model_extra or {}, request.extra_body or {}):
-        if source.get(name) is not None:
-            return source[name]
-    return None
 
 
 def plain_text(content):
@@ -262,6 +253,7 @@ class AsyncChatCompletionService(ServingEngine):
             temperature=request.temperature,
             top_p=request.top_p,
             max_tokens=request.max_tokens,
+            repetition_detection=(repetition_detection := extra_field(request, "repetition_detection")),
         )
         if error:
             return error
@@ -317,6 +309,7 @@ class AsyncChatCompletionService(ServingEngine):
             "stop": list(stop) + [s for s in prepared.extra_stop if s not in stop],
             "stop_token_ids": prepared.stop_token_ids,
             "enforcer": enforcer,
+            "repetition_detection": repetition_detection,
         }
 
         # All n sequences push to one queue; deltas carry their seq_id.

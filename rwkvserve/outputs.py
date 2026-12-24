@@ -18,7 +18,7 @@ class CompletionOutput:
         text: Generated text.
         token_ids: List of generated token IDs.
         cumulative_logprob: Cumulative log probability (optional).
-        finish_reason: Reason for finishing ("stop", "length", or None).
+        finish_reason: Reason for finishing ("stop", "length", "repetition", or None).
     """
     index: int
     text: str

@@ -79,6 +79,13 @@ class SequenceState:
     enforcer: Optional[Any] = None
     enforcer_finished: bool = False
 
+    repetition: Optional[Any] = None  # RepetitionDetectionParams: ends a reply that goes round in circles
+
+    @property
+    def repeats(self) -> bool:
+        """Whether the reply ends in a repetition that ``repetition`` looks for."""
+        return self.repetition is not None and self.repetition.found(self.generated_tokens)
+
     @property
     def is_finished(self) -> bool:
         """Check whether the sequence has finished generation."""
@@ -90,7 +97,7 @@ class SequenceState:
             return True
         if len(self.generated_tokens) >= self.max_new_tokens:
             return True
-        return False
+        return self.repeats
 
 
 def build_kernels(model, device, dtype, head_size=64):

@@ -20,7 +20,7 @@ from rwkvserve.api.protocol import (
     ErrorResponse,
     UsageInfo,
 )
-from rwkvserve.api.serving_engine import ServingEngine
+from rwkvserve.api.serving_engine import ServingEngine, extra_field
 from rwkvserve.engine.core import RWKVEngine
 
 if TYPE_CHECKING:
@@ -55,6 +55,7 @@ class AsyncCompletionService(ServingEngine):
             temperature=request.temperature,
             top_p=request.top_p,
             max_tokens=request.max_tokens,
+            repetition_detection=(repetition_detection := extra_field(request, "repetition_detection")),
         )
         if error:
             return error
@@ -90,6 +91,7 @@ class AsyncCompletionService(ServingEngine):
             "top_k": request.top_k,
             "logit_bias": request.logit_bias,
             "stop": request.stop,
+            "repetition_detection": repetition_detection,
         }
         
         if request.stream:

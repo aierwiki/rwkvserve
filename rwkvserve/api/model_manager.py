@@ -218,6 +218,7 @@ class ModelConfig:
             pp_devices=config_dict.get("pp_devices"),
             pp_layers=config_dict.get("pp_layers"),
             dp_worker_threads=config_dict.get("dp_worker_threads"),
+            engine_kwargs={k: config_dict[k] for k in ("repetition_detection",) if k in config_dict},
             tool_format=config_dict.get("tool_format", "tags"),
             tool_guard=config_dict.get("tool_guard", True),
             default_max_tokens=config_dict.get("default_max_tokens"),
@@ -623,6 +624,8 @@ class ModelManager:
             tool_format: json              # function calls in the prompt: tags / json (default tags)
             tool_guard: true               # a call of an offered function can only be one that can be run (default true)
             default_max_tokens: 2048       # the length of a reply when the request names none (default 100)
+            repetition_detection:          # end a reply that goes round in circles (default: never)
+              {max_pattern_size: 160, min_count: 4, min_tokens: 48}
           - name: reader
             path: /path/to/reader_export
             reader_reread_followup: auto   # vision readers: off / last / auto / all / a number of images (default auto)

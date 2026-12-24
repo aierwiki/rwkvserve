@@ -366,6 +366,14 @@ Reasoning:
   --enable-reasoning          Enable reasoning content extraction
   --reasoning-parser NAME     Parser name (default: deepseek_r1)
 
+Replies:
+  --default-max-tokens N      The most tokens of a reply when the request names no limit. YAML: default_max_tokens
+  --repetition-detection JSON End a reply that goes round in circles, with finish_reason "repetition" (off by default):
+                              when its last tokens are one pattern of min_pattern_size to max_pattern_size tokens,
+                              min_count times in a row and min_tokens tokens long in all, e.g.
+                              '{"max_pattern_size": 160, "min_count": 4, "min_tokens": 48}'; a request's
+                              "repetition_detection" overrides it. YAML: repetition_detection
+
 Tool calls:
   --tool-format {json,tags}   How calls and their results are written in the prompt: <tool_call> and <tool_response>
                               tags (tags, the default), or a ```json fence and "Function output:" (json); a

@@ -28,7 +28,7 @@ from rwkvserve.data.tokenizers import (
 )
 from rwkvserve.utils import create_model_hub
 from rwkvserve.entrypoints import LLM
-from rwkvserve.sampling_params import SamplingParams
+from rwkvserve.sampling_params import RepetitionDetectionParams, SamplingParams
 from rwkvserve.outputs import RequestOutput, CompletionOutput
 from rwkvserve.peft import load_and_merge_lora
 
@@ -45,6 +45,7 @@ __all__ = [
     # vLLM-style batch inference
     "LLM",
     "SamplingParams",
+    "RepetitionDetectionParams",
     "RequestOutput",
     "CompletionOutput",
     # Tokenizer

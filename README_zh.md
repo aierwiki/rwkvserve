@@ -305,6 +305,14 @@ Reasoning 参数:
   --enable-reasoning          启用 reasoning 内容提取
   --reasoning-parser NAME     解析器名称（默认: deepseek_r1）
 
+回复参数:
+  --default-max-tokens N      请求没写长度上限时，一条回复最多多少个 token。YAML 键名 default_max_tokens
+  --repetition-detection JSON 回复原地打转时提前结束，finish_reason 为 "repetition"（默认不检查）。
+                              条件：结尾是同一段内容连着重复，这一段长 min_pattern_size 到 max_pattern_size 个
+                              token，至少连着 min_count 次，合计至少 min_tokens 个 token，例如
+                              '{"max_pattern_size": 160, "min_count": 4, "min_tokens": 48}'；
+                              请求里的 "repetition_detection" 可覆盖。YAML 键名 repetition_detection
+
 工具调用参数:
   --tool-format {json,tags}   调用和结果在提示词里的写法：<tool_call> 和 <tool_response> 标签（tags，默认），或
                               ```json 代码块和 "Function output:"（json）；请求里的 "tool_format" 可覆盖。

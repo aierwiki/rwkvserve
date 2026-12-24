@@ -5,7 +5,60 @@ Provides a vLLM-like SamplingParams interface for controlling text generation be
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, List, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+
+@dataclass(frozen=True)
+class RepetitionDetectionParams:
+    """When a reply that goes round in circles is ended (vLLM's option of this name, and ``min_tokens``).
+
+    A reply ends, with finish_reason "repetition", as soon as its last tokens are one pattern of ``min_pattern_size`` to
+    ``max_pattern_size`` tokens that comes at least ``min_count`` times in a row and takes up at least ``min_tokens``
+    tokens in all. The text keeps what was repeated so far.
+
+    Args:
+        max_pattern_size: The longest pattern looked for, in tokens. 0: nothing is looked for.
+        min_pattern_size: The shortest one (0: 1).
+        min_count: How many times in a row, at least 2.
+        min_tokens: How many tokens the repetition has to take up (default 0). Not one of vLLM's: a short pattern is
+            right a few times in a row, in a line of dashes or under the head of a table, and wrong a hundred times.
+    """
+    max_pattern_size: int = 0
+    min_pattern_size: int = 0
+    min_count: int = 0
+    min_tokens: int = 0
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"repetition_detection: {name} must be a non-negative integer, not {value!r}")
+        if self.min_pattern_size > self.max_pattern_size:
+            raise ValueError("repetition_detection: min_pattern_size must not be above max_pattern_size")
+        if self.max_pattern_size and self.min_count < 2:
+            raise ValueError("repetition_detection: min_count must be at least 2")
+
+    @classmethod
+    def of(cls, value: Union["RepetitionDetectionParams", Dict[str, int], None]) -> Optional["RepetitionDetectionParams"]:
+        """The parameters that ``value`` gives, an object of this class or a dict of its fields; None: nothing to look for."""
+        if isinstance(value, dict):
+            unknown = sorted(map(str, value.keys() - cls.__dataclass_fields__.keys()))
+            if unknown:
+                raise ValueError(f"repetition_detection has no {', '.join(unknown)}")
+            value = cls(**value)
+        elif value is not None and not isinstance(value, cls):
+            raise ValueError(f"repetition_detection must be an object, not {value!r}")
+        return value if value is not None and value.max_pattern_size else None
+
+    def found(self, tokens: Sequence[int]) -> bool:
+        """Whether ``tokens``, a list, end in such a repetition. Asked after every token of a reply: a pattern size costs
+        one comparison unless the last token stands that far back as well."""
+        n = len(tokens)
+        for size in range(max(self.min_pattern_size, 1), min(self.max_pattern_size, n // max(self.min_count, 2)) + 1):
+            if tokens[-1] == tokens[-1 - size]:
+                length = size * max(self.min_count, -(-self.min_tokens // size))
+                if length <= n and tokens[n - length + size:] == tokens[n - length:n - size]:
+                    return True
+        return False
 
 
 @dataclass
@@ -28,6 +81,8 @@ class SamplingParams:
         repetition_penalty: Repetition penalty factor.
         logit_bias: Mapping of token ID to bias value. -100 means the token
             is forbidden from being generated.
+        repetition_detection: End a reply that goes round in circles: a
+            RepetitionDetectionParams or a dict of its fields (default: None, off).
 
     Example:
         >>> params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=100)
@@ -43,9 +98,11 @@ class SamplingParams:
     skip_special_tokens: bool = True
     repetition_penalty: float = 1.0
     logit_bias: Optional[dict] = None
+    repetition_detection: Union[RepetitionDetectionParams, Dict[str, int], None] = None
 
     def __post_init__(self):
         """Validate parameters."""
+        self.repetition_detection = RepetitionDetectionParams.of(self.repetition_detection)
         if self.temperature < 0:
             raise ValueError(f"temperature must be >= 0, got {self.temperature}")
         if not 0 <= self.top_p <= 1:
@@ -77,4 +134,5 @@ class SamplingParams:
             "skip_special_tokens": self.skip_special_tokens,
             "repetition_penalty": self.repetition_penalty,
             "logit_bias": self.logit_bias,
+            "repetition_detection": self.repetition_detection and dict(vars(self.repetition_detection)),
         }

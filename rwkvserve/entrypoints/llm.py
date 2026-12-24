@@ -269,6 +269,7 @@ class LLM:
                 top_k=sampling_params.top_k,
                 logit_bias=sampling_params.logit_bias,
                 eos_token_id=self.eos_token_id,
+                repetition=sampling_params.repetition_detection,
             )
             sequences.append(seq)
         
@@ -376,7 +377,7 @@ class LLM:
         if len(req_state.generated_tokens) >= req_state.sampling_params.max_tokens:
             return "length"
         
-        return "stop"
+        return "repetition" if seq_state.repeats else "stop"
     
     def _build_request_output(self, req_state: RequestState) -> RequestOutput:
         """Build a RequestOutput from the completed request state."""

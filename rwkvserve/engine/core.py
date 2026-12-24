@@ -15,7 +15,7 @@ Output protocol: every request has an asyncio.Queue that receives one
 ``GenerationDelta`` per sampled token. ``delta.text`` is byte-safe (multi-byte
 characters split across tokens are held back until complete) and never contains
 a stop string or the EOS text; the last delta has ``finish_reason`` set
-("stop", "length" or "error").
+("stop", "length", "repetition" or "error").
 """
 
 import asyncio
@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, TYPE_CHECKING, Union
 import torch
 
 from rwkvserve.inference.scheduler_core import SchedulerCore, SequenceState, SeqStatus
+from rwkvserve.sampling_params import RepetitionDetectionParams
 
 if TYPE_CHECKING:
     from rwkvserve.inference.state_cache import StateCache
@@ -38,7 +39,7 @@ class GenerationDelta:
     seq_id: str
     token_ids: List[int] = field(default_factory=list)
     text: str = ""
-    finish_reason: Optional[str] = None  # None while generating; "stop" | "length" | "error"
+    finish_reason: Optional[str] = None  # None while generating; "stop" | "length" | "repetition" | "error"
     error: Optional[str] = None
 
 
@@ -64,6 +65,7 @@ class RWKVEngine:
         graph_backend: Optional[Any] = None,
         fused_decode: Optional[bool] = None,
         fused_block: Optional[bool] = None,
+        repetition_detection: Union[RepetitionDetectionParams, Dict[str, int], None] = None,
     ):
         """compact_state: decode in place on a dense slot region with batched sampling (default;
         see SchedulerCore). False or RWKVSERVE_LEGACY_DECODE=1: the previous gather/scatter path.
@@ -74,7 +76,10 @@ class RWKVEngine:
         fused_decode: fused element-wise ops in single-token steps (bit-identical; see SchedulerCore).
         None: RWKVSERVE_FUSED_DECODE (default off).
         fused_block: every block as one C++ call, in prefill and decoding (bit-identical; see SchedulerCore).
-        None: RWKVSERVE_FUSED_BLOCK (default off)."""
+        None: RWKVSERVE_FUSED_BLOCK (default off).
+        repetition_detection: when a reply that goes round in circles is ended, for the requests that do not say so
+        themselves (a RepetitionDetectionParams or a dict of its fields; default: never)."""
+        self.repetition_detection = RepetitionDetectionParams.of(repetition_detection)
         self.model = model
         self.tokenizer = tokenizer
         self.device = next(model.parameters()).device
@@ -151,6 +156,7 @@ class RWKVEngine:
             stop = [stop]
         elif stop is None:
             stop = []
+        repetition = sampling_params.get("repetition_detection")
 
         seq = SequenceState(
             seq_id=request_id,
@@ -164,6 +170,7 @@ class RWKVEngine:
             eos_token_id=self.tokenizer.eos_token_id,
             enforcer=sampling_params.get("enforcer"),
             stop_token_ids=list(sampling_params.get("stop_token_ids") or []),
+            repetition=self.repetition_detection if repetition is None else RepetitionDetectionParams.of(repetition),
         )
         seq.original_tokens = token_ids
         seq.cache_key = cache_key
@@ -367,6 +374,8 @@ class RWKVEngine:
             finish = "stop"
         elif len(seq.generated_tokens) >= seq.max_new_tokens:
             finish = "length"
+        elif seq.repeats:
+            finish = "repetition"
 
         checker = seq.stop_checker
         if checker is not None:

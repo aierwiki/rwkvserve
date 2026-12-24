@@ -8,6 +8,7 @@ import os
 import signal
 import time
 import gc
+import json
 from typing import List, Optional
 import torch
 
@@ -175,6 +176,17 @@ def _followup_setting(text: str):
     try:
         return followup_setting(text)
     except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def _repetition_setting(text: str):
+    """--repetition-detection: the fields of ``RepetitionDetectionParams`` as a JSON object."""
+    from rwkvserve.sampling_params import RepetitionDetectionParams
+    try:
+        value = json.loads(text)
+        RepetitionDetectionParams.of(value)
+        return value
+    except ValueError as e:   # json's own errors are ValueErrors as well
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
@@ -363,6 +375,16 @@ Use --pp N to split each model's layers across N GPUs in one process:
              "null). Many clients name none and take a cut reply for a whole one: give a chat or coding agent's server "
              "a few thousand. Default: 100 tokens for a limit left out; for a null one 1024 in a chat, 16 in a "
              "completion. Also the YAML key default_max_tokens",
+    )
+    reply_group.add_argument(
+        "--repetition-detection",
+        type=_repetition_setting,
+        default=None,
+        metavar="JSON",
+        help="End a reply that goes round in circles, with finish_reason \"repetition\", instead of letting it run to its "
+             "limit: when its last tokens are one pattern of min_pattern_size to max_pattern_size tokens, min_count times in "
+             "a row and min_tokens tokens long in all, e.g. '{\"max_pattern_size\": 160, \"min_count\": 4, \"min_tokens\": 48}'. "
+             "A request's \"repetition_detection\" overrides it. Off by default. Also the YAML key repetition_detection",
     )
 
     tool_group = parser.add_argument_group("Tool calling arguments")
@@ -719,6 +741,8 @@ Use --pp N to split each model's layers across N GPUs in one process:
             config.cuda_graph_sizes = parse_sizes(args.cuda_graph_sizes)
         if args.fused_block:
             config.engine_kwargs["fused_block"] = True
+        if args.repetition_detection is not None:
+            config.engine_kwargs["repetition_detection"] = args.repetition_detection
 
         if args.pp > 1 or pp_layers:
             config.pp_size = args.pp
