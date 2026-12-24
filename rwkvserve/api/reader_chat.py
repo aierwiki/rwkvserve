@@ -16,10 +16,15 @@ Flow of a request:
 Sampling, streaming, stop strings, n and the reasoning parser are the shared chat service's.
 
 Re-read layouts (``render``'s reread / reread_followup; module docstring of rwkvserve.inference.vision_reader):
-- follow-up re-read, ON by default ("last"): the question to be answered, when it has text and no image of its own,
+- follow-up re-read, ON by default ("auto"): the question to be answered, when it has text and no image of its own,
   re-reads the conversation's images with that text, laid out like a question-first message: the images of the latest
   user message that had images ("last"), the N most recent distinct ones (a number N), every distinct one ("all"), or
-  none ("off": the turn is plain text). Follow-up questions that have been answered are plain text.
+  none ("off": the turn is plain text). "auto": the images the question names by number ("in the second screenshot",
+  "第三张图"), the 8 most recent when it speaks of several or of earlier ones ("which screenshot", "compare both images",
+  "the previous picture"), else as "last" (rwkvserve.inference.image_mentions; English and Chinese). Three images in
+  three turns, then a question that names one of them (240 conversations, 1.5B reader): 62.1 right with "auto", 60.8 with
+  "all", 29.6 with "last", which reads another image; 67.9 when the question comes with its image in a new conversation.
+  Follow-up questions that have been answered are plain text.
   This is the agent case: a screenshot shared as context, the question a few turns later. The reader has only seen
   the image with the first turn's text (or blind); re-reading it with the actual question recovers what a
   question-first turn gets. Measured with a 1.5B reader (turn 1 "describe the image", turn 2 the benchmark
@@ -48,9 +53,9 @@ random. The messages of the request stay as they are, the prompt has the questio
 one shortened to its beginning and end). Every such message of the conversation gets the question before it, not only the
 last one, so the next turn's prompt goes on from this one's and the State Cache serves it.
 Server settings (set when the model is loaded): ModelConfig.reader_reread / reader_reread_followup / reader_ask_again (YAML
-keys of the same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,all,N}`` /
+keys of the same names; ``rwkvserve --reader-reread`` / ``--reader-reread-followup {off,last,auto,all,N}`` /
 ``--reader-ask-again N``), also in every data-parallel worker. A request overrides them with its own fields, at the top level of the body or in ``extra_body``:
-``"reread": true|false`` and ``"reread_followup": "off"|"last"|"all"|N`` (or true = "last" / false = "off"); null or
+``"reread": true|false`` and ``"reread_followup": "off"|"last"|"auto"|"all"|N`` (or true = "auto" / false = "off"); null or
 absent: the server's. ``"ask_again"``: the most tokens of a question said again (0 or false: never; true: the
 server's number). Any other value is rejected (HTTP 400).
 Strip order: the readings these layouts add are laid out as the reader was trained (the recipe's ``reread_strip``,
@@ -81,10 +86,10 @@ def wants_thinking(request) -> bool:
 
 
 def reread_options(request, reread: bool = True,
-                   reread_followup: Union[str, int] = "last") -> Tuple[bool, Union[str, int]]:
+                   reread_followup: Union[str, int] = "auto") -> Tuple[bool, Union[str, int]]:
     """The re-read layouts of a request, (reread, reread_followup) for ``ReaderRunner.render``: the request's
-    "reread" (true / false) and "reread_followup" ("off" / "last" / "all" / a number of images, or true / false) where
-    it sets them, else the given server settings. ValueError (HTTP 400) for any other value."""
+    "reread" (true / false) and "reread_followup" ("off" / "last" / "auto" / "all" / a number of images, or true / false)
+    where it sets them, else the given server settings. ValueError (HTTP 400) for any other value."""
     value = extra_field(request, "reread")
     if value is not None:
         if not isinstance(value, bool):
@@ -143,7 +148,7 @@ def strip_option(request) -> dict:
 class ReaderChatService(AsyncChatCompletionService):
     supports_images = True
 
-    def __init__(self, engine, runner, *args, reread: bool = True, reread_followup="last", ask_again: int = ASK_AGAIN,
+    def __init__(self, engine, runner, *args, reread: bool = True, reread_followup="auto", ask_again: int = ASK_AGAIN,
                  **kwargs):
         """reread / reread_followup / ask_again: the server settings of the layouts in the module docstring; a request's
         own fields override them."""

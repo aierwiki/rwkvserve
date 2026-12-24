@@ -314,7 +314,7 @@ Re-reading images (prompt layouts of the reader chat; server settings, overridab
 
 | Option | Default | What it does |
 |--------|---------|--------------|
-| Follow-up re-read: `--reader-reread-followup {off,last,all,N}`, YAML `reader_reread_followup`, request `"reread_followup"` | `last` (on) | The question being asked, when it comes without an image of its own, re-reads the conversation's images *with that question*, laid out like a question-first message: the images of the latest user message that had images (`last`), the N most recent distinct images (a number), every distinct earlier image (`all`), or none (`off`: the turn is plain text). Follow-up questions that have been answered are plain text, so a conversation of any length keeps its images where they were sent and re-reads them only for the question at hand. |
+| Follow-up re-read: `--reader-reread-followup {off,last,auto,all,N}`, YAML `reader_reread_followup`, request `"reread_followup"` | `auto` (on) | The question being asked, when it comes without an image of its own, re-reads the conversation's images *with that question*, laid out like a question-first message: the images of the latest user message that had images (`last`), the N most recent distinct images (a number), every distinct earlier image (`all`), or none (`off`: the turn is plain text). `auto`: what the question says, in English or Chinese: the images it names by number ("in the second screenshot", "第三张图"), the 8 most recent when it speaks of several or of earlier ones ("which screenshot", "compare both images"), else as `last`; a question that does not say goes on with what the one before it was about. Follow-up questions that have been answered are plain text, so a conversation of any length keeps its images where they were sent and re-reads them only for the question at hand. |
 | The question said again: `--reader-ask-again N`, YAML `reader_ask_again`, request `"ask_again"` | 256 | Images that come after the question they are for (the screenshot a function returns; a picture sent after "please send me the image") get that question said again with them, laid out like a question-first message; a question of more than N tokens with its beginning and end (`0`: never). A turn with a text of the user's own is left alone. |
 | Same-message re-read: `--reader-reread` / `--no-reader-reread`, YAML `reader_reread`, request `"reread"` | on | A user message whose images come before its text reads them blind, then the text, then the same images again, this time with the text (`false`: read them once). |
 
@@ -324,7 +324,7 @@ A question that leans on what was said before ("and in 2020?") needs a reader th
 
 The same-message re-read is for the image first, question after case (a screenshot pasted before the question). Untrained it was mixed (DocVQA +4.8, ScreenSpot +8.5, CountBench and MMBench about -2); a reader trained with it (rwkvtune `--reread-frac 0.5`; 12 benchmarks x 500 questions, image first) goes from 62.93 read once to 65.17 re-read (question-first 65.77), UI group 52.2 -> 63.7, DocVQA 58.1 -> 72.1, with no loss on CountBench (64.6 -> 64.2) or MMBench (69.8 -> 69.8); another checkpoint of the same run: 62.65 -> 65.07, and 64.05 -> 67.65 with thinking on (question-first 68.47). Cost: one more reader pass per image of an image-first message and the image's positions in the sequence again (about 1.9k for a 1344x1344 image). `--no-reader-reread`, YAML `reader_reread: false` or a request's `"reread": false` reads the images once.
 
-Per request, at the top level of the body or in `extra_body` (OpenAI SDK: `extra_body={"reread_followup": "off"}`): `"reread": true|false`, `"reread_followup": "off"|"last"|"all"|N` (`true` = `"last"`, `false` = `"off"`); absent or `null` = the server's setting; any other value is a 400 error. Data-parallel workers get the server settings too (`DataParallelEngine.worker_stats()` reports them per worker as `reader_reread`).
+Per request, at the top level of the body or in `extra_body` (OpenAI SDK: `extra_body={"reread_followup": "off"}`): `"reread": true|false`, `"reread_followup": "off"|"last"|"auto"|"all"|N` (`true` = `"auto"`, `false` = `"off"`); absent or `null` = the server's setting; any other value is a 400 error. Data-parallel workers get the server settings too (`DataParallelEngine.worker_stats()` reports them per worker as `reader_reread`).
 
 `"reread_strip": W` (same places) lays the readings a re-read adds out in vertical strips of W columns, each row by row, instead of row by row over the whole width (`1` = column by column, `0` = row by row). Absent or `null` = as the reader was trained (its recipe's `reread_strip`, rwkvtune `--reread-strip`; normally row by row). There is no server setting for it.
 
@@ -361,10 +361,11 @@ Tool calls:
                               request's "tool_format" overrides it. YAML: tool_format
 
 Vision reader (rwkv7_vision_reader):
-  --reader-reread-followup {off,last,all,N}
+  --reader-reread-followup {off,last,auto,all,N}
                               A later question without images re-reads the conversation's images with it
-                              (default last: the latest user message's images; N: the N most recent ones;
-                              all: every distinct one); a request's "reread_followup" overrides it
+                              (default auto: the ones it speaks of, else as last, the latest user message's
+                              images; N: the N most recent ones; all: every distinct one); a request's
+                              "reread_followup" overrides it
   --reader-reread / --no-reader-reread
                               An image-first message reads its images again after its text (default on:
                               trained readers gain, ~1.9k more positions per 1344x1344 image; --no-reader-reread

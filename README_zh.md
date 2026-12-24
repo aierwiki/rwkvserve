@@ -300,9 +300,11 @@ Reasoning 参数:
                               YAML 键名 tool_format
 
 视觉读图器参数（rwkv7_vision_reader）:
-  --reader-reread-followup {off,last,all,N}
-                              当前的问题没有自己的图时，带着它把对话里的图再读一遍（默认 last：最近一条带图
-                              用户消息的图；N：最近 N 张不同的图；all：之前出现过的每张图；off：不重读）。
+  --reader-reread-followup {off,last,auto,all,N}
+                              当前的问题没有自己的图时，带着它把对话里的图再读一遍。默认 auto：问题点名了哪张
+                              （“第二张截图里……”）就读哪张，说到好几张或更早的图（“哪张图”“两张有什么区别”）
+                              就读最近 8 张，都没说就和 last 一样；last：最近一条带图用户消息的图；N：最近 N 张
+                              不同的图；all：之前出现过的每张图；off：不重读。
                               已经答过的追问在历史里只留文字；请求里的 "reread_followup" 可覆盖
   --reader-reread / --no-reader-reread
                               图在文字前的消息，读完文字后再带着文字把图读一遍（默认开：用 --reread-frac

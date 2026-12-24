@@ -14,7 +14,8 @@ rendered and prefilled:
   learned boundary vectors, thinking on, several images (one twice), question_after off, and after a first turn in
   each layout (question first, image first, image first re-read); = the conversation whose follow-up message carries
   the images after its text;
-- which images: the most recent user message that had images ("last", = True), the N most recent distinct ones, or every
+- which images: the most recent user message that had images ("last"; "auto", = True, when the question does not say), the
+  ones the question speaks of ("auto"), the N most recent distinct ones, or every
   distinct earlier image ("all"); only the question being asked (since 2026-12-24: before, every follow-up question of a
   conversation kept its re-readings, and after some 60 of them nothing was read again), the ones before it as the text
   they are; ``lasting``, up to where the next prompt of the conversation is this one; the image limit (the most recent
@@ -191,6 +192,50 @@ def test_which_images_and_which_question(readers):
     # a system message first, consecutive user messages merged into one turn: the follow-up is the later turn
     merged = [msg("system", "Be brief."), user(a), user(text_part("Q1")), msg("assistant", "x"), msg("user", "Q2")]
     assert readings(runner.render(merged, reread_followup="last")) == [(IMG_A, "", True), (IMG_A, "Q2", False)]
+
+
+def test_auto_reads_the_images_the_question_speaks_of(readers):
+    runner = ReaderRunner(with_recipe(readers["boundary"], image_numbers=True))
+    turn = lambda q, *urls: [user(text_part(q), *map(image_part, urls)), msg("assistant", "x")]   # noqa: E731
+    three = turn("Q1", IMG_A) + turn("Q2", IMG_B) + turn("Q3", IMG_C)
+
+    def again(conv, *questions, **kw):
+        conv = conv + [m for q in questions[:-1] for m in (msg("user", q), msg("assistant", "y"))]
+        got = runner.render(conv + [msg("user", questions[-1])], reread_followup="auto", **kw)
+        return [(r.url, r.place) for r in got.images[shown(conv):]], got
+
+    shown = lambda conv: sum(p.type != "text" for m in conv if isinstance(m.content, list) for p in m.content)   # noqa: E731
+    every = [(u, f"[Image {i} of 3]") for i, u in enumerate((IMG_A, IMG_B, IMG_C), 1)]
+    last, first, second = [(IMG_C, "")], [(IMG_A, "")], [(IMG_B, "")]
+    for q, want in (("And the total?", last), ("In the second image, what is the total?", second), ("第一张图的标题是什么", first),
+                    ("Compare the first and the third screenshot.", [every[0], every[2]]), ("Which image is the largest?", every),
+                    ("What changed since the first screenshot?", every), ("In image 7, who is it?", every), ("最后一张图呢？", last)):
+        assert again(three, q)[0] == want, q
+    # as the named setting, token by token
+    ask = lambda q: three + [msg("user", q)]   # noqa: E731
+    assert again(three, "And the total?")[1] == runner.render(ask("And the total?"), reread_followup="last")
+    assert again(three, "Which image is the largest?")[1] == runner.render(ask("Which image is the largest?"), reread_followup="all")
+    assert runner.render(ask("Why?"), reread_followup=True) == runner.render(ask("Why?"), reread_followup="auto")
+
+    # the conversation stays with the image it speaks of, until a new one comes or it says otherwise
+    assert again(three, "In the first image, what is the total?", "And the tax?")[0] == first
+    assert again(three, "In the first image, what is the total?", "And in the last image?", "And the tax?")[0] == last
+    assert again(three[:2] + turn("Is it the first image?", IMG_B), "And the tax?")[0] == second
+    # the results of functions are not the user's words
+    called = "<tool_response>\nimage 2 of 3\n</tool_response>"
+    assert again(three, called)[0] == last and again(three, "Find the code of the first screenshot.", called)[0] == first
+
+    # several images in one message: its numbers; several messages of several images: "the second" may be either
+    one, two = turn("Q1", IMG_A, IMG_B, IMG_C), turn("Q1", IMG_A) + turn("Q2", IMG_B, IMG_C)
+    assert again(one, "And the total?")[0] == every and again(one, "In the second image: the total?")[0] == second
+    assert again(two, "In the second image: the total?")[0] == every
+    # an image shown twice is the second as well as the third; the limit
+    twice = turn("Q1", IMG_A) + turn("Q2", IMG_B) + turn("Q3", IMG_B)
+    assert again(twice, "In the third image: the total?")[0] == second
+    runner.max_images = 4
+    assert again(three, "Compare the first and the third image.")[0] == last and again(three, "Which image?")[0] == last
+    runner.max_images = 3
+    assert again(three, "In the first image: the total?")[0] == []
 
 
 def test_a_long_conversation_about_one_image(readers):

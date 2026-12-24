@@ -919,7 +919,7 @@ def test_reader_streaming_and_errors_through_the_api(reader_ref, reader_api, alo
 
 def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api, aloop):
     """A vision reader's re-read settings (ModelConfig.reader_reread / reader_reread_followup, 2026-12-21) are the
-    chat service's in every worker: the defaults (follow-up re-read "last", same-message re-read on), and others
+    chat service's in every worker: the defaults (follow-up re-read "auto", same-message re-read on), and others
     given to the model config (both off); a request's own fields still override them in the worker. So is the format of
     function calls (ModelConfig.tool_format)."""
     from rwkvserve.api.protocol import ChatMessage
@@ -927,7 +927,7 @@ def test_reader_reread_settings_reach_every_worker(rand, reader_dir, reader_api,
 
     client, _, loaded = reader_api
     stats = client.portal.call(loaded.data_parallel_engine.worker_stats)
-    assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "last"}] * 2
+    assert [s["reader_reread"] for s in stats] == [{"reread": True, "reread_followup": "auto"}] * 2
 
     config = reader_config(reader_dir, GPUS)
     config.reader_reread, config.reader_reread_followup, config.tool_format, config.reader_ask_again = False, "off", "json", 0

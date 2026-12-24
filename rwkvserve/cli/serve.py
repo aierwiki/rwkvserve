@@ -382,9 +382,10 @@ Use --pp N to split each model's layers across N GPUs in one process:
         "--reader-reread-followup",
         type=_followup_setting,
         default=None,
-        metavar="{off,last,all,N}",
+        metavar="{off,last,auto,all,N}",
         help="A later question without images of its own re-reads the conversation's images with that question: "
-             "those of the latest user message with images (last, the default), the N most recent distinct ones "
+             "those of the latest user message with images (last), the ones the question speaks of and else as last "
+             "(auto, the default: 'in the second screenshot', 'compare both images'), the N most recent distinct ones "
              "(a number), every distinct one (all), or none (off). Costs a reader pass and the image's positions (~1.9k for 1344x1344) per image per follow-up "
              "turn; recovered the whole follow-up loss untrained (MMBench 66.5 -> 71.0). A request's "
              "\"reread_followup\" overrides it. Also the YAML key reader_reread_followup",

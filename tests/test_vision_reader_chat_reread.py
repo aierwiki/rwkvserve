@@ -5,7 +5,8 @@ come from the server (ModelConfig.reader_reread / reader_reread_followup: YAML k
 ``--reader-reread-followup``; every data-parallel worker: test_data_parallel.py) and a request's "reread" /
 "reread_followup" fields override them. Checked here, through the HTTP API on test_vision_reader_serving's ``rand``
 reader:
-- the defaults: a follow-up question re-reads the conversation's images ("last"), an image-first message reads its
+- the defaults: a follow-up question re-reads the conversation's images ("auto": those of the latest message with images
+  unless it speaks of others), an image-first message reads its
   images again after its text (same-message re-read on, since 12-21: trained readers gain from it); the prompt the
   service built is the one ``render`` gives with those settings (usage prompt_tokens, and the State Cache key the
   prompt was cached under);
@@ -46,6 +47,9 @@ TWO_IMAGE_TURNS = [{"role": "user", "content": [text_part("What is this?"), imag
                    {"role": "user", "content": [text_part("And this one?"), image_part(IMG_C)]},
                    {"role": "assistant", "content": "More shapes."},
                    {"role": "user", "content": "Which of the two has more red?"}]
+
+
+BOTH = TWO_IMAGE_TURNS[:-1] + [{"role": "user", "content": "Which image has more red?"}]
 
 
 def follow(messages, answer, question):
@@ -100,7 +104,7 @@ def test_defaults_reread_followups_and_image_first_messages(rand):
     calls = counting(runner)
     with app_client(runner) as client:
         service = served().chat_service
-        assert (service.reread, service.reread_followup) == (True, "last")
+        assert (service.reread, service.reread_followup) == (True, "auto")
 
         # an image-first message: read blind, then again after its text, with the text (same-message re-read)
         body = chat(client, IMAGE_FIRST)
@@ -120,7 +124,7 @@ def test_defaults_reread_followups_and_image_first_messages(rand):
         assert usage(body2) == on.positions > off.positions
         assert cached(on.keys) and not cached(off.keys)
 
-        # "last": the latest user message with images only (IMG_C), not every earlier one
+        # the latest user message with images only (IMG_C), not every earlier one, unless the question speaks of them
         body3 = chat(client, TWO_IMAGE_TURNS)
         last, every = rendered(runner, TWO_IMAGE_TURNS, reread_followup="last"), \
             rendered(runner, TWO_IMAGE_TURNS, reread_followup="all")
@@ -140,7 +144,10 @@ def test_request_fields_override_the_default_settings(rand):
         ({"reread_followup": "off"}, turn2, (True, "off")),
         ({"reread_followup": False}, turn2, (True, "off")),
         ({"reread_followup": "last"}, turn2, (True, "last")),
-        ({"reread_followup": True}, turn2, (True, "last")),
+        ({"reread_followup": True}, turn2, (True, "last")),      # "auto": the only image
+        ({"reread_followup": True}, BOTH, (True, "all")),
+        ({}, BOTH, (True, "all")),
+        ({"reread_followup": "last"}, BOTH, (True, "last")),
         ({"reread_followup": None}, turn2, (True, "last")),     # null: the server's setting
         ({"reread_followup": "all"}, TWO_IMAGE_TURNS, (True, "all")),
         ({"reread_followup": 2}, TWO_IMAGE_TURNS, (True, 2)),
@@ -199,11 +206,11 @@ def test_invalid_values_are_rejected(rand):
 
 
 def test_setting_names(rand):
-    """The follow-up re-read as a setting: "off" / "last" / "all" or a number of images, as text too (booleans: True =
-    "last"), which render takes as they are ("off" = False: the rendering without the option)."""
+    """The follow-up re-read as a setting: "off" / "last" / "auto" / "all" or a number of images, as text too (booleans: True =
+    "auto"), which render takes as they are ("off" = False: the rendering without the option)."""
     from rwkvserve.inference.vision_reader import followup_setting
-    assert [followup_setting(v) for v in ("off", "last", "all", True, False, 1, 8, "8")] == \
-        ["off", "last", "all", "last", "off", 1, 8, 8]
+    assert [followup_setting(v) for v in ("off", "last", "auto", "all", True, False, 1, 8, "8")] == \
+        ["off", "last", "auto", "all", "auto", "off", 1, 8, 8]
     for bad in (None, "Last", "none", 0, -1, 1.0, "0", "-1", "1.5", ["last"]):
         with pytest.raises(ValueError, match="reread_followup"):
             followup_setting(bad)
@@ -230,7 +237,7 @@ def test_model_config_settings_reach_the_service_and_requests_override_them(rand
         cases = [({}, {}),
                  ({"reread": True}, {"reread": True}),
                  ({"reread_followup": "last"}, {"reread_followup": "last"}),
-                 ({"reread": True, "reread_followup": True}, {"reread": True, "reread_followup": "last"})]
+                 ({"reread": True, "reread_followup": True}, {"reread": True, "reread_followup": "auto"})]
         got = []
         for fields, kw in cases:
             want = rendered(runner, conv, **kw)
@@ -249,7 +256,7 @@ models:
   - {name: e, path: /e, device: cpu, reader_reread: yes}
 """)["models"]
     assert [(c.reader_reread, c.reader_reread_followup) for c in map(configs, loaded)] == \
-        [(False, "off"), (True, "all"), (True, 8), (True, "last")]   # YAML reads a bare off as false: "off"
+        [(False, "off"), (True, "all"), (True, 8), (True, "auto")]   # YAML reads a bare off as false: "off"
     with pytest.raises(ValueError, match="reader_reread_followup"):
         configs({"name": "d", "path": "/d", "device": "cpu", "reader_reread_followup": "Last"})
 
@@ -271,12 +278,12 @@ models:
         return [(c.reader_reread, c.reader_reread_followup) for c in seen.pop()]
 
     path = ["--model-path", str(tmp_path)]
-    assert settings(*path) == [(True, "last")]   # the defaults: both on
+    assert settings(*path) == [(True, "auto")]   # the defaults: both on
     assert settings(*path, "--no-reader-reread", "--reader-reread-followup", "all") == [(False, "all")]
     assert settings(*path, "--reader-reread", "--reader-reread-followup", "off") == [(True, "off")]
     assert settings(*path, "--reader-reread-followup", "8") == [(True, 8)]
-    assert settings("--model", f"r:{tmp_path}", "--no-reader-reread") == [(False, "last")]
-    assert settings("--model", f"r:{tmp_path}", "--reader-reread") == [(True, "last")]
+    assert settings("--model", f"r:{tmp_path}", "--no-reader-reread") == [(False, "auto")]
+    assert settings("--model", f"r:{tmp_path}", "--reader-reread") == [(True, "auto")]
     assert settings("--model-config", str(model_file)) == [(False, "off")]
     assert settings("--model-config", str(model_file), "--reader-reread", "--reader-reread-followup", "last") \
         == [(True, "last")]

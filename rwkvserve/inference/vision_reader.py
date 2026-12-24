@@ -25,8 +25,9 @@ Conversation format (``render``), each piece tokenized on its own exactly as in 
                               of its own after a message with images: the question-first layout of a message that
                               brings those images after its text, so the reader reads them again, this time with q;
                               "\\n{q}" unless the recipe's question_after is off. Which images: those of the most
-                              recent user message that had images ('last', the default), the N most recent distinct
-                              ones (a number), or every distinct one ('all'). Once it is answered it stands in the
+                              recent user message that had images ('last'), the N most recent distinct ones (a
+                              number), every distinct one ('all'), or what the question says ('auto', the chat
+                              service's default: "in the second screenshot"). Once it is answered it stands in the
                               conversation as text)
   then                        "\\n\\nAssistant: <think></think" ">"   (">" is forced; generation starts after it)
   earlier assistant replies:  "{content}\\n\\n" right after that forced ">"
@@ -113,21 +114,23 @@ STOP = "\n\n"
 CHANGES_WITHIN = 4   # images of its size shown before it that an image is compared with (a reader with ``changes``)
 # The follow-up re-read as a setting (render's reread_followup, ModelConfig.reader_reread_followup, serve
 # --reader-reread-followup, a chat request's "reread_followup"): off, which earlier images a follow-up question
-# re-reads, or how many of the most recent distinct ones (``followup_setting``)
-FOLLOWUP_SETTINGS = ("off", "last", "all")
+# re-reads, or how many of the most recent distinct ones (``followup_setting``). "auto": as "last", unless the question
+# speaks of others
+FOLLOWUP_SETTINGS = ("off", "last", "auto", "all")
+AUTO_IMAGES = 8      # "auto": the most of them read again for a question about several or earlier ones
 
 
 def followup_setting(value, name: str = "reread_followup"):
-    """A follow-up re-read setting -> "off", "last", "all" or a number of images: one of those names, a whole number
-    from 1 on (also as text: a command line's), or a boolean (True = "last"; YAML reads a bare off / on as a boolean).
+    """A follow-up re-read setting -> "off", "last", "auto", "all" or a number of images: one of those names, a whole number
+    from 1 on (also as text: a command line's), or a boolean (True = "auto"; YAML reads a bare off / on as a boolean).
     ValueError for anything else."""
     if isinstance(value, bool):
-        return "last" if value else "off"
+        return "auto" if value else "off"
     if isinstance(value, str) and value.isdecimal():
         value = int(value)
     if value in FOLLOWUP_SETTINGS if isinstance(value, str) else isinstance(value, int) and value >= 1:
         return value
-    raise ValueError(f"{name} must be one of 'off', 'last', 'all' or a number of images from 1 on, not {value!r}")
+    raise ValueError(f"{name} must be one of 'off', 'last', 'auto', 'all' or a number of images from 1 on, not {value!r}")
 
 
 def strip_setting(value, name: str = "reread_strip") -> int:
@@ -338,13 +341,15 @@ class ReaderRunner:
         it stands, and once more, read with the text, after the text (the module docstring's re-read layout). Every
         other message, and every message without it, is rendered as before.
         reread_followup: False (default: every message as before; also None or "off"), or a ``followup_setting`` (the
-        chat service passes its own, "last" by default: rwkvserve.api.reader_chat). When the last message, the question
+        chat service passes its own, "auto" by default: rwkvserve.api.reader_chat). When the last message, the question
         to be answered, has text and no images of its own and stands after a message with images, it is laid out as a
         question-first message that brings those images after its text (the module docstring's follow-up re-read): the
         images of the most recent user message that had images ("last"), the N most recent distinct ones (a number) or
-        every distinct one ("all"), in order of first appearance. A follow-up question that has been answered stands in
-        the conversation as the text it was: every image is in the prompt where it was sent, and once more with the
-        question that is being asked. (Until 2026-12-24 every follow-up of a conversation kept its re-readings: they
+        every distinct one ("all"), in order of first appearance; "auto": the ones the question names by number ("in the
+        second screenshot"), the ``AUTO_IMAGES`` most recent when it speaks of several or of earlier ones, else as "last"
+        (``image_mentions``; a question that does not say goes on with what the ones before it spoke of, back to the last
+        message with images). A follow-up question that has been answered stands in the conversation as the text it was:
+        every image is in the prompt where it was sent, and once more with the question that is being asked. (Until 2026-12-24 every follow-up of a conversation kept its re-readings: they
         used up ``max_images``, after some 60 questions nothing was read again without a word about it, and the model
         saw one image read with many questions; training knows one.) The re-readings count toward ``max_images`` after
         the images of the conversation: the most recent ones that fit are read again, and when none fits the message is
@@ -380,18 +385,21 @@ class ReaderRunner:
         shown: List[List[str]] = []   # the image URLs of every user message so far that had images (reread_followup)
         said: List[Tuple[str, str]] = []   # the turns before this one: (question, answer)
         asked = ""                         # the text of the latest user message
+        since: List[str] = []              # the texts of the user messages after the latest one with images
         for i, (role, parts) in enumerate(turns):
             texts = [t for kind, t in parts if kind == "text" and t.strip()]
             urls = [t for kind, t in parts if kind == "image"]
             text = clean_question("\n".join(texts))
             last = i == len(turns) - 1
             again, places = False, None   # again: a follow-up re-read, this turn's images were read before
+            if role == "user":
+                since = [] if urls else since + [text]
             if role == "user" and urls:
                 shown.append(urls)
             elif role == "user" and last and followup != "off" and text and shown:
                 # The question to be answered is a follow-up: the earlier images come with it, after its text (the parts
                 # only say where the text is: first, so the question-first layout below).
-                urls, places = self._followup_urls(shown, followup, self.max_images - len(out.images))
+                urls, places = self._followup_urls(shown, followup, self.max_images - len(out.images), since)
                 again = bool(urls)
                 out.lasting = len(keys) if urls else 0
             if role == "system":
@@ -468,13 +476,28 @@ class ReaderRunner:
         return tuple(b.sha for b in before if grid(b) == grid(ref))[-CHANGES_WITHIN:]
 
     @staticmethod
-    def _followup_urls(shown: List[List[str]], mode, room: int) -> Tuple[List[str], List[str]]:
+    def _followup_urls(shown: List[List[str]], mode, room: int, texts=()) -> Tuple[List[str], List[str]]:
         """The images a follow-up question re-reads (``render``'s reread_followup) and what the reader is told each one
         is (a recipe's image numbers): those of the last message that had images ("last"), the ``mode`` most recent
-        distinct ones so far or every distinct one ("all"), at most ``room`` of them, the most recent ones (none: [])."""
+        distinct ones so far or every distinct one ("all"), at most ``room`` of them, the most recent ones (none: []).
+        "auto": what the question says, the last of ``texts`` (the user's messages since the latest images). A number means
+        the same whether one counts the conversation's images or a message's when every message had one or only one
+        message had any; otherwise, and for a number there is no image for, the most recent ones are read, as for a
+        question about several."""
         from rwkvtune.vision.reader.model import image_places
 
-        urls = shown[-1] if mode == "last" else list(dict.fromkeys(u for message in shown for u in message))
+        from rwkvserve.inference.image_mentions import LATEST, spoken_of
+
+        every = [u for message in shown for u in message]     # an image shown twice counts twice
+        urls = list(dict.fromkeys(every))
+        if mode == "auto":
+            named = spoken_of(texts) if len(urls) > 1 else LATEST
+            if isinstance(named, list) and named[-1] <= len(every) and (len(shown) == 1 or max(map(len, shown)) == 1):
+                some = {every[k - 1]: image_places(len(every))[k - 1] for k in named[-room:]} if room > 0 else {}
+                return list(some), list(some.values()) if len(some) > 1 else [""] * len(some)
+            mode = "last" if named == LATEST else AUTO_IMAGES
+        if mode == "last":
+            urls = shown[-1]
         most = room if isinstance(mode, str) else min(mode, room)
         some = urls[max(0, len(urls) - most):] if most > 0 else []
         return some, image_places(len(urls))[-len(some):] if len(some) > 1 else [""] * len(some)

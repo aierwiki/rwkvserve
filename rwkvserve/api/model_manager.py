@@ -83,10 +83,11 @@ class ModelConfig:
     # which a request can override with its "reread" / "reread_followup" fields. reader_reread: an image-first
     # message reads its images again after its text, with the text (default on: readers trained with rwkvtune
     # --reread-frac gain from it). reader_reread_followup: a later question without images of its own re-reads the
-    # conversation's images with that question: "last" (the latest user message with images), a number (the most
-    # recent distinct ones), "all" (every distinct one) or "off". Other models ignore both.
+    # conversation's images with that question: "last" (the latest user message with images), "auto" (those the question
+    # speaks of, else as "last"), a number (the most recent distinct ones), "all" (every distinct one) or "off". Other
+    # models ignore both.
     reader_reread: bool = True
-    reader_reread_followup: Union[str, int] = "last"
+    reader_reread_followup: Union[str, int] = "auto"
     # Images that come after the question they are for (the screenshot a function returns) get it said again with them, at most
     # this many tokens of it; 0: never. A request's "ask_again" overrides it.
     reader_ask_again: int = 256
@@ -216,7 +217,7 @@ class ModelConfig:
             tool_format=config_dict.get("tool_format", "tags"),
             default_max_tokens=config_dict.get("default_max_tokens"),
             reader_reread=config_dict.get("reader_reread", True),
-            reader_reread_followup=config_dict.get("reader_reread_followup", "last"),
+            reader_reread_followup=config_dict.get("reader_reread_followup", "auto"),
             reader_ask_again=config_dict.get("reader_ask_again", 256),
             reader_max_images=config_dict.get("reader_max_images", 64),
         )
@@ -331,7 +332,7 @@ class ModelManager:
     def register_reader_runner(self, name: str, runner: Any, *, config: Optional[ModelConfig] = None) -> LoadedModel:
         """Register a loaded vision reader (``rwkv7_vision_reader``): its RWKV runs in a normal engine, image
         segments are prefilled by the runner. The chat service's re-read layouts come from the config
-        (reader_reread / reader_reread_followup; default: follow-up re-read "last", same-message re-read on), and
+        (reader_reread / reader_reread_followup; default: follow-up re-read "auto", same-message re-read on), and
         so does its image limit (reader_max_images) when a config is given; without one the runner keeps its own."""
         from rwkvserve.api.reader_chat import ReaderChatService
 
@@ -617,7 +618,7 @@ class ModelManager:
             default_max_tokens: 2048       # the length of a reply when the request names none (default 100)
           - name: reader
             path: /path/to/reader_export
-            reader_reread_followup: last   # vision readers: off / last / all / a number of images (default last)
+            reader_reread_followup: auto   # vision readers: off / last / auto / all / a number of images (default auto)
             reader_ask_again: 256          # vision readers: a question said again with images that come after it, tokens (0: never)
             reader_reread: true            # vision readers (default true; false: read image-first once)
             reader_max_images: 64          # vision readers: image readings per conversation (default 64)

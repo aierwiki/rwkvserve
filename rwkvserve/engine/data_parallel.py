@@ -397,7 +397,7 @@ class DataParallelEngine:
         worker_threads: Optional[int] = None,
         tool_format: str = "tags",
         reader_reread: bool = True,
-        reader_reread_followup: Union[str, int] = "last",
+        reader_reread_followup: Union[str, int] = "auto",
         reader_max_images: int = 64,
         reader_ask_again: int = 256,
     ):
