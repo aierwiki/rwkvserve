@@ -81,10 +81,12 @@ def _build_op_library(name: str, sources, cuda_defines, cxx_defines=(), cuda_fla
     """JIT-build (or load the cached build of) a TORCH_LIBRARY extension registering namespace ``name``.
     cuda_flags: the function that adds the compiler flags to the defines (default: the WKV kernels' flags)."""
     from torch.utils.cpp_extension import load
+    from .cuda_compiler import cuda_compiler
     define = f'-DRWKV_OP_NS={name}'
-    load(name=name, sources=list(sources), is_python_module=False, verbose=False,
-         extra_cflags=['-O3', define] + list(cxx_defines),
-         extra_cuda_cflags=(cuda_flags or _kernel_cflags)([define] + list(cuda_defines)))
+    with cuda_compiler(_get_cache_dir()):
+        load(name=name, sources=list(sources), is_python_module=False, verbose=False,
+             extra_cflags=['-O3', define] + list(cxx_defines),
+             extra_cuda_cflags=(cuda_flags or _kernel_cflags)([define] + list(cuda_defines)))
 
 
 def _get_rank():
@@ -209,6 +211,7 @@ def load_cpu_operator(head_size: int = 64) -> Callable:
     def _cpu_operator_wrapper(r, w, k, v, a, b, state=None, return_state=False, inplace=False):
         """inplace: write the final state into ``state`` (and return it) instead of a new tensor."""
         output, final_state = RUN_CPU_RWKV7(r, w, k, v, a, b, head_size, state=state)
+        output = output.to(r.dtype)      # computed in fp32, given back as the kernels do: the next layer has r's dtype
         if inplace and state is not None:
             state.copy_(final_state)
             final_state = state
@@ -277,18 +280,17 @@ def load_cuda_operator_train(head_size: int = 64) -> Callable:
 
         defines = [f'-D_C_={head_size}', f'-D_CHUNK_LEN_={CHUNK_LEN}']
 
-        if rank == 0:
+        try:
             with _interprocess_build_lock(module_name):
                 start_time = time.time()
                 _build_op_library(module_name, sources, defines)
                 load_time = time.time() - start_time
-                print(f"Training operator loaded ({load_time:.2f}s)")
-
-
-        if rank > 0:
-            with _interprocess_build_lock(module_name):
-                _build_op_library(module_name, sources, defines)
-            print(f"[Rank {rank}] Training operator loaded")
+            print(f"Training operator loaded ({load_time:.2f}s)" if rank == 0 else f"[Rank {rank}] Training operator loaded")
+        except Exception as e:   # as the inference operator below: a server without a compiler answers, only slowly
+            print(f"Warning: CUDA operator compilation failed: {e}")
+            print("  Falling back to pure PyTorch implementation (slower)")
+            _cuda_operator_train[head_size] = load_cpu_operator(head_size)
+            return _cuda_operator_train[head_size]
 
         train_ops = getattr(torch.ops, module_name)
         op_forward, op_backward = train_ops.forward, train_ops.backward
@@ -627,6 +629,7 @@ def load_cuda_operator_infctx():
             return _cuda_operator_infctx
 
         from torch.utils.cpp_extension import load
+        from .cuda_compiler import cuda_compiler
 
         rank = _get_rank()
         world_size = _get_world_size()
@@ -647,7 +650,7 @@ def load_cuda_operator_infctx():
 
         try:
             if rank == 0:
-                with _interprocess_build_lock(module_name):
+                with _interprocess_build_lock(module_name), cuda_compiler(_get_cache_dir()):
                     start_time = time.time()
                     _cuda_operator_infctx = load(
                         name=module_name,
@@ -664,7 +667,7 @@ def load_cuda_operator_infctx():
 
 
             if rank > 0:
-                with _interprocess_build_lock(module_name):
+                with _interprocess_build_lock(module_name), cuda_compiler(_get_cache_dir()):
                     _cuda_operator_infctx = load(
                         name=module_name,
                         sources=[

@@ -63,6 +63,18 @@ def test_a_model_on_the_cpu_in_a_process_set_up_for_a_gpu(monkeypatch):
         assert torch.equal(tiny()(ids), want)
 
 
+@pytest.mark.parametrize('stateful', [False, True])
+def test_the_portable_recurrence_runs_a_model_in_bf16(stateful):
+    """What a GPU falls back to without a compiler. It gave fp32 back, and the layer after it took only bf16."""
+    ids = torch.arange(20).view(1, 20)
+
+    def run(model):
+        with torch.no_grad():
+            return model.forward_with_state(ids)[0] if stateful else model(ids)
+    want, got = run(tiny()), run(tiny().to(torch.bfloat16))
+    assert (got.float() - want).abs().max() < 0.05 * want.abs().max()
+
+
 @pytest.mark.parametrize('value', [None, 'cpu', 'cuda'])
 def test_the_fused_block_does_not_ask_the_variable(monkeypatch, value):
     from rwkvserve.models.rwkv7 import fused_block

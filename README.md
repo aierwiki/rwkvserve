@@ -37,6 +37,14 @@ pip install -e ".[structured-output]"
 pip install -e ".[all]"
 ```
 
+The GPU kernels are compiled when a machine uses them for the first time, a minute or two in all; this takes `g++` and CUDA's `nvcc`. On a machine without a CUDA toolkit pip can install the compiler, beside the CUDA libraries that PyTorch brought along, and rwkvserve finds it there:
+
+```bash
+pip install "cuda-toolkit[nvcc]"
+```
+
+With no compiler at all the server still answers, on plain PyTorch and many times slower.
+
 ## Quick Start
 
 Install the [matching PyTorch, TorchNPU, and CANN releases](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md) to use Ascend. Select an NPU with `rwkvserve --model-path /path/to/model --device npu --dtype fp32` or pass `device="npu:0"` when loading a model in Python. RWKV-7 runs the PyTorch recurrence on the selected device.

@@ -37,6 +37,14 @@ pip install -e ".[structured-output]"
 pip install -e ".[all]"
 ```
 
+GPU 算子在一台机器上第一次用到时现场编译，一共一两分钟，需要 `g++` 和 CUDA 的 `nvcc`。机器上没有 CUDA 工具包时，可以用 pip 装编译器，它和 PyTorch 自带的 CUDA 库放在一起，rwkvserve 会自己找到：
+
+```bash
+pip install "cuda-toolkit[nvcc]"
+```
+
+一个编译器都没有时服务照常回答，只是退回纯 PyTorch，慢很多倍。
+
 ## 快速开始
 
 ### 1. 启动 API 服务
