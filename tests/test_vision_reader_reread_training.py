@@ -203,3 +203,28 @@ def test_served_answer_is_the_trainers_generate(rand, images):
     # not vacuous: the image-first prompt (one blind reading) prefilled to its own last-but-one key is another state
     once = runner.render([ChatMessage(role="user", content=content)])
     assert max_diff(served, runner.prefill_batch([PrefillJob(once, 0, None, end=runner.prefill_end(once))])[0]) > 1e-3
+
+
+def test_a_request_with_functions_is_a_row_with_a_system_message(models):
+    """An agent's request: its instructions and the list of its functions (``api.tools``) in the system message, a question and a
+    screenshot; trained: a row whose 'system' is that message and whose answer is the call."""
+    from rwkvserve.api.tools import prepare_tools
+    vr, train = models["moved"]
+    runner = ReaderRunner(vr)
+    point = {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}
+    tools = [{"type": "function", "function": {"name": "click", "description": "Click at a point.", "parameters": point}}]
+    content = [text_part("Open the  settings."), image_part(IMG_A)]
+    messages = prepare_tools([ChatMessage(role="system", content="You control a computer.\n\n\nBe brief."),
+                              ChatMessage(role="user", content=content)], tools).messages
+    rendered = runner.render(messages)
+    _, seen = serving_prefill(runner, rendered)
+    call = '<tool_call>\n{"name":"click","arguments":{"x":5,"y":7}}\n</tool_call>'
+    row = dict(training_sample(content, None), answer=call, system="\n\n" + messages[0].content + "\n")
+    items = train.loss_items([row])
+    x, ctx, tgt, _, idx = train.assemble(items, seen["embeds"], seen["vecs"], pad=False)
+    (s, m), = tgt
+    n = len(train.system_ids(row["system"]))   # what follows it is a prompt as ever
+    got = idx[0, :n].tolist() + training_stream(train, idx[0, n:s + 1].tolist(), [(at - n, k) for at, k in train._img_pos[0]])
+    assert got == expand(vr, rendered.keys, seen["embeds"])
+    text = train.tok.decode([t for t in idx[0].tolist() if t])
+    assert text.startswith("System: You control a computer.\nBe brief.\nTools:\n[\n{") and text.endswith(call + "\n\n")
